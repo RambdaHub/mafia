@@ -63,6 +63,7 @@ const CONFIG = {
   NIGHT_SEC: 60,                    // 시간 내 미제출 → 행동 없음 (접속이 끊긴 사람 대비)
   TALK_MAX: 3,                      // 봇이 있는 판에서 낮마다 할 수 있는 한마디 수
   CONNECT_MS: 10000,                // 입장 시도 제한 시간
+  RELAY_LOST_MS: 6000,              // 우회 연결은 소식을 2초마다 주고받아 더 넉넉하게 봅니다
   LOST_MS: 2000,                    // 방장 소식이 이만큼 없으면 '연결 끊김' 안내(3초 안에 표시)
   SHIELD_MS: 500,                   // 페이즈 전환 시 터치 차단
   SESSION_TTL_MS: 6 * 3600 * 1000,
@@ -145,16 +146,18 @@ const mine = () => { const p = myPriv_(); return p && p.phaseKey === phaseKey(pu
 /* ============================================================
    4. 네트워크 (PeerJS)
    방장 Peer ID는 mafia4-room-{코드}. 게스트는 방장하고만 연결됩니다.
+   직접 연결이 막히면 공개 중계 서버를 거치는 우회 연결로 자동 전환합니다.
    ============================================================ */
-let peer = null, link = null, netSeq = 0;   // link: 게스트가 방장과 맺은 연결
+let peer = null, link = null;   // link: 게스트가 방장과 맺은 연결
 const conns = new Map();                    // 방장: 좌석 ID → { c, seen }
 let creating = false, restoring = false, connectAt = 0, attemptAt = 0, retryAt = 0;
+let noneAt = 0, deadAt = 0, lastPing = 0;   // 방 없음 / 연결 서버 오류를 확인한 시각
 let lastHeard = 0, lost = false, hostClosed = false;
 const hostPeerId = () => 'mafia4-room-' + session.code;
 const send = (c, msg) => { try { if (c?.open) c.send(JSON.stringify(msg)); } catch (e) { console.warn(e); } };
 const parse = (raw) => { try { const m = JSON.parse(raw); return m && typeof m === 'object' ? m : null; } catch { return null; } };
 const MSG = {
-  timeout: '연결이 10초 넘게 걸리고 있습니다. LTE/5G로 전환 후 다시 시도해 주세요.',
+  timeout: '연결이 10초 넘게 걸리고 있습니다. 와이파이와 LTE/5G를 바꾼 뒤 다시 시도해 주세요. 모두 최신 화면인지 새로고침도 해 보세요.',
   none: '방을 찾을 수 없습니다. 코드를 확인하거나 방장이 접속해 있는지 물어봐 주세요.',
   server: '연결 서버에 접속하지 못했습니다. 인터넷 상태를 확인하고 다시 시도해 주세요.',
   old: '이 브라우저는 실시간 연결을 지원하지 않습니다. Chrome이나 Safari로 열어 주세요.',
@@ -162,39 +165,215 @@ const MSG = {
   playing: '이미 게임이 진행 중인 방입니다.',
 };
 
+/* ---- 우회 연결 ----
+   통신사나 공유기가 휴대폰끼리의 직접 연결을 막으면, 키가 필요 없는 공개 MQTT 중계 서버를
+   거쳐 방장과 연결합니다. 내용은 방장과 게스트만 풀 수 있게 암호화합니다(ECDH + AES-GCM). */
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+const canRelay = !!(window.crypto?.subtle && window.WebSocket);
+const FORCE_RELAY = params.get('relay') === '1';   // 주소에 ?relay=1을 붙이면 우회 연결만 사용(점검용)
+const utf8 = (s) => new TextEncoder().encode(s);
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const joinBytes = (...parts) => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let i = 0; parts.forEach((p) => { out.set(p, i); i += p.length; }); return out; };
+
+/* 필요한 기능만 담은 작은 MQTT 3.1.1 클라이언트 (QoS 0) */
+function mqttOpen(url, topic, { up, message, down }) {
+  const m = { up: false, closed: false, at: Date.now(), pub() {}, close() {} };
+  let ws, buf = new Uint8Array(0), heard = Date.now();
+  const end = () => { if (m.closed) return; m.closed = true; m.up = false; m.at = Date.now(); clearInterval(timer); try { ws.close(); } catch {} down?.(m); };
+  const timer = setInterval(() => {
+    const idle = Date.now() - heard;
+    if ((!m.up && Date.now() - m.at > 8000) || idle > 50000) end(); else if (m.up) packet(0xc0);
+  }, 15000);
+  setTimeout(() => { if (!m.up) end(); }, 8000);
+  const str = (s) => { const b = utf8(s); return joinBytes([b.length >> 8, b.length & 255], b); };
+  const packet = (head, ...body) => {
+    const data = joinBytes(...body), len = []; let n = data.length;
+    do { const d = n % 128; n = Math.floor(n / 128); len.push(n ? d | 128 : d); } while (n);
+    if (ws.readyState === 1) ws.send(joinBytes([head], len, data));
+  };
+  try { ws = new WebSocket(url, 'mqtt'); } catch { setTimeout(end); return m; }
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => packet(0x10, str('MQTT'), [4, 2, 0, 45], str('mf' + rid()));
+  ws.onclose = ws.onerror = end;
+  ws.onmessage = ({ data }) => {
+    heard = Date.now(); buf = joinBytes(buf, new Uint8Array(data));
+    while (buf.length > 1) {
+      let len = 0, mul = 1, i = 1, b;
+      do { if (i >= buf.length) return; b = buf[i++]; len += (b & 127) * mul; mul *= 128; } while (b & 128 && i < 5);
+      if (buf.length < i + len) return;
+      const head = buf[0], body = buf.slice(i, i + len); buf = buf.slice(i + len);
+      const type = head >> 4;
+      if (type === 2) { if (body[1]) return end(); packet(0x82, [0, 1], str(topic), [0]); }
+      else if (type === 9) { if (body[2] === 0x80) return end(); m.up = true; up?.(m); }
+      else if (type === 3) {
+        const n = (body[0] << 8) | body[1], skip = 2 + n + (head & 6 ? 2 : 0);
+        const msg = parse(new TextDecoder().decode(body.slice(skip))); if (msg) message(m, msg);
+      }
+    }
+  };
+  m.pub = (to, obj) => packet(0x30, str(to), utf8(JSON.stringify(obj)));
+  m.close = end;
+  return m;
+}
+
+let relayKeys = null;
+const myRelayKeys = () => relayKeys ??= crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveKey'])
+  .then(async (k) => ({ priv: k.privateKey, pub: b64(await crypto.subtle.exportKey('raw', k.publicKey)) }));
+async function relaySecret(theirs) {
+  const pubKey = await crypto.subtle.importKey('raw', unb64(theirs), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  return crypto.subtle.deriveKey({ name: 'ECDH', public: pubKey }, (await myRelayKeys()).priv, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+/* 방 코드가 그대로 드러나지 않게 해시한 주소를 씁니다. */
+async function relayTopic(code) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8('mafia4p|' + code)));
+  return 'mafia4p/' + [...h.slice(0, 12)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+/* PeerJS의 연결과 같은 모양(on / send / close / open)으로 감싼 우회 연결 */
+function relayConn(m, to, cid, key, side) {
+  const h = {}, emit = (e, ...a) => (h[e] || []).forEach((f) => f(...a));
+  let tx = 0, rx = 0, sending = Promise.resolve(), reading = Promise.resolve();
+  const c = {
+    kind: 'relay', open: true, m,
+    on(e, f) { (h[e] ??= []).push(f); },
+    send(text) {
+      const n = tx++;
+      sending = sending.then(async () => {
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: utf8(side + n) }, key, utf8(text));
+        const bytes = new Uint8Array(ct); let bin = '';
+        for (let i = 0; i < bytes.length; i += 4096) bin += String.fromCharCode(...bytes.subarray(i, i + 4096));
+        m.pub(to, { k: 'd', cid, n, iv: b64(iv), ct: btoa(bin) });
+      }).catch((e) => console.warn(e));
+    },
+    receive(x) {
+      reading = reading.then(async () => {
+        if (!c.open || x.n < rx) return;
+        if (x.n > rx) return c.close();   // 중간 메시지가 빠졌으면 다시 연결해 전체 상태를 새로 받음
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(x.iv), additionalData: utf8((side === 'h' ? 'g' : 'h') + x.n) }, key, unb64(x.ct));
+        rx++; emit('data', new TextDecoder().decode(plain));
+      }).catch(() => {});
+    },
+    close() { if (c.open) { m.pub(to, { k: 'x', cid }); c.gone(); } },
+    gone() { if (c.open) { c.open = false; emit('close'); } },
+  };
+  return c;
+}
+
+/* 방장 쪽: 두 중계 서버에서 게스트를 기다립니다. */
+let hostRelays = new Map(), relayGuests = new Map();
+function hostRelayTick(now) {
+  if (!canRelay) return;
+  const s = session;
+  BROKERS.forEach((url) => {
+    const cur = hostRelays.get(url);
+    if (cur && !(cur.closed && now - cur.at > 4000)) return;
+    const slot = { closed: false, at: now, close() { slot.closed = true; } }; hostRelays.set(url, slot);
+    relayTopic(s.code).then((base) => {
+      if (session !== s || slot.closed) return;
+      hostRelays.set(url, mqttOpen(url, base + '/h', {
+        up: () => render(),
+        down: (m) => relayGuests.forEach((c, cid) => { if (c.m === m) { relayGuests.delete(cid); c.gone?.(); } }),
+        message: (m, x) => { if (session === s) hostRelayMessage(m, x, base).catch(() => {}); },
+      }));
+    });
+  });
+}
+async function hostRelayMessage(m, x, base) {
+  if (typeof x.cid !== 'string' || !/^[0-9a-f]{16}$/.test(x.cid)) return;
+  const c = relayGuests.get(x.cid), to = `${base}/g/${x.cid}`;
+  if (x.k === 'd') return c?.receive?.(x);
+  if (x.k === 'x') { relayGuests.delete(x.cid); return c?.gone?.(); }
+  if (x.k !== 'syn' || typeof x.pub !== 'string') return;
+  if (c) { if (c.m === m && c.send) m.pub(to, { k: 'ack', pub: (await myRelayKeys()).pub }); return; }
+  if (relayGuests.size > 30) return;
+  relayGuests.set(x.cid, { m });          // 같은 요청이 겹쳐 와도 한 번만 처리
+  try {
+    const rc = relayConn(m, to, x.cid, await relaySecret(x.pub), 'h');
+    relayGuests.set(x.cid, rc); rc.on('close', () => relayGuests.delete(x.cid));
+    accept(rc); m.pub(to, { k: 'ack', pub: (await myRelayKeys()).pub });
+  } catch { relayGuests.delete(x.cid); }
+}
+
+/* 게스트 쪽: 직접 연결과 나란히 준비해 두고, 2.5초 안에 직접 연결이 안 되면 우회로 들어갑니다. */
+let guestRelay = null;
+function guestRelayStart() {
+  guestRelay = null; if (!canRelay) return;
+  const g = guestRelay = { cid: rid(), socks: [], acked: false, lastSyn: 0, base: '', pub: '' }, s = session;
+  Promise.all([relayTopic(s.code), myRelayKeys()]).then(([base, keys]) => {
+    if (guestRelay !== g || session !== s) return;
+    g.base = base; g.pub = keys.pub;
+    g.socks = BROKERS.map((url) => mqttOpen(url, `${base}/g/${g.cid}`, {
+      up: () => { if (guestRelay === g) guestSyn(Date.now()); },
+      down: (m) => { if (g.conn?.m === m) g.conn.gone(); },
+      message: async (m, x) => {
+        if (guestRelay !== g || x.cid && x.cid !== g.cid) return;
+        if (x.k === 'd') g.conn?.receive(x);
+        else if (x.k === 'x') g.conn?.gone();
+        else if (x.k === 'ack' && !g.acked && !link?.open) {
+          g.acked = true;
+          try {
+            const c = relayConn(m, base + '/h', g.cid, await relaySecret(x.pub), 'g');
+            if (guestRelay !== g || link?.open) return;
+            g.conn = c; g.socks.forEach((o) => { if (o !== m) o.close(); });
+            store.set('relayFirst', Date.now());
+            useLink(c); const p = peer; peer = null; try { p?.destroy(); } catch {}
+          } catch { g.acked = false; }
+        }
+      },
+    }));
+  });
+}
+function guestSyn(now) {
+  const g = guestRelay; if (!g || g.acked || link?.open || now - g.lastSyn < 1200) return;
+  const early = FORCE_RELAY || noneAt || deadAt || now - (store.get('relayFirst') || 0) < 600000;
+  if (!early && now - attemptAt < 2500) return;
+  const live = g.socks.filter((m) => m.up); if (!live.length) return;
+  g.lastSyn = now; live.forEach((m) => m.pub(g.base + '/h', { k: 'syn', cid: g.cid, pub: g.pub }));
+}
+function dropGuestRelay() { const g = guestRelay; guestRelay = null; g?.socks.forEach((m) => m.close()); }
+const isRelay = (c) => c?.kind === 'relay';
+
 function dropPeer() {
-  netSeq++; const p = peer; peer = link = null; conns.clear();
+  const p = peer; peer = link = null; conns.clear();
+  dropGuestRelay(); hostRelays.forEach((m) => m.close()); hostRelays = new Map(); relayGuests = new Map();
   if (p) { try { p.destroy(); } catch {} }
 }
-/* 이전 연결에서 늦게 도착한 이벤트는 무시합니다. */
-const guard = () => { const seq = netSeq; return (fn) => (...a) => { if (seq === netSeq && session) fn(...a); }; };
 
 /* ---- 게스트 ---- */
+function useLink(c) {
+  link = c;
+  const ok = (fn) => (...a) => { if (link === c && session) fn(...a); };   // 버린 연결의 늦은 이벤트는 무시
+  c.on('data', ok((raw) => { const m = parse(raw); if (m) { lastHeard = Date.now(); onHostMessage(m); } }));
+  c.on('close', ok(linkLost)); c.on('error', ok(linkLost));
+  send(c, { t: 'hello', playerId: me.secret, nickname: me.name });
+}
 function guestConnect() {
-  dropPeer(); const ok = guard();
-  attemptAt = Date.now(); retryAt = 0;
+  dropPeer();
+  attemptAt = Date.now(); retryAt = noneAt = deadAt = 0;
+  guestRelayStart();
+  if (FORCE_RELAY && canRelay) return;
+  if (typeof Peer === 'undefined') { deadAt = attemptAt; return; }
   const p = peer = new Peer({ debug: 0 });
-  p.on('open', ok(() => {
-    const c = link = p.connect(hostPeerId(), { reliable: true });
-    c.on('open', ok(() => send(c, { t: 'hello', playerId: me.secret, nickname: me.name })));
-    c.on('data', ok((raw) => { const m = parse(raw); if (m) { lastHeard = Date.now(); onHostMessage(m); } }));
-    c.on('close', ok(linkLost));
-    c.on('error', ok(linkLost));
-  }));
-  if (screen === 'connecting' && !restoring) probeRoom(ok);
-  p.on('error', ok((e) => {
-    if (e.type === 'browser-incompatible') return fail(MSG.old);
-    if (link?.open) return;  // 중계 서버만 끊긴 경우 — 방장과의 직접 연결은 살아 있음
-    if (screen === 'connecting' && !restoring) return fail(e.type === 'peer-unavailable' ? MSG.none : MSG.server);
-    linkLost();
-  }));
+  p.on('open', () => {
+    if (peer !== p) return;
+    const c = p.connect(hostPeerId(), { reliable: true });
+    c.on('open', () => { if (peer !== p || link?.open) return c.close(); dropGuestRelay(); useLink(c); });
+  });
+  p.on('error', (e) => {
+    if (peer !== p || link?.open) return;   // 연결 서버만 끊긴 경우 — 방장과의 직접 연결은 살아 있음
+    if (e.type === 'peer-unavailable') noneAt ||= Date.now();
+    else if (e.type !== 'webrtc') deadAt ||= Date.now();
+    guestSyn(Date.now());
+  });
+  if (screen === 'connecting' && !restoring) probeRoom(p);
 }
 /* 없는 방에 접속하면 서버가 몇 초 뒤에야 알려 줍니다. 그래서 방장 ID로 잠깐 등록해 봅니다.
-   등록이 되면 그 ID를 쓰는 방장이 없다는 뜻이므로 바로 '방 없음'을 안내합니다. */
-function probeRoom(ok) {
+   등록이 되면 그 ID를 쓰는 방장이 없다는 뜻입니다. 우회로도 답이 없으면 '방 없음'을 안내합니다. */
+function probeRoom(p) {
   const q = new Peer(hostPeerId(), { debug: 0 });
   const stop = () => setTimeout(() => { try { q.destroy(); } catch {} }, 0);
-  q.on('open', () => { stop(); ok(() => { if (screen === 'connecting') fail(MSG.none); })(); });
+  q.on('open', () => { stop(); if (peer === p && screen === 'connecting') { noneAt ||= Date.now(); guestSyn(Date.now()); } });
   q.on('error', stop);
   setTimeout(stop, 5000);
 }
@@ -218,13 +397,17 @@ function onHostMessage(m) {
 }
 function guestTick(now, gap) {
   if (gap > 3000) lastHeard = Math.max(lastHeard, now - 1500);  // 내 화면이 꺼져 있던 것이므로 잠시 유예
+  guestSyn(now);
+  const relayDead = !guestRelay || (guestRelay.socks.length > 0 && guestRelay.socks.every((m) => m.closed));
+  const noWay = !link && ((noneAt && now - noneAt > 1800) || (deadAt && relayDead));
   if (screen === 'connecting') {
-    if (now - connectAt > CONFIG.CONNECT_MS) return fail(restoring && retryAt ? MSG.none : MSG.timeout);
-    if (retryAt && now > retryAt) guestConnect();
+    if (now - connectAt > CONFIG.CONNECT_MS) return fail(restoring ? MSG.none : MSG.timeout);
+    if (noWay && !restoring) return fail(noneAt ? MSG.none : MSG.server);
+    if ((retryAt && now > retryAt) || (noWay && now - attemptAt > 3000)) guestConnect();
   } else if (screen === 'room' && !hostClosed) {
-    if (now - lastHeard > CONFIG.LOST_MS) setLost();
-    if (lost && ((retryAt && now > retryAt) || (!retryAt && now - Math.max(attemptAt, lastHeard) > 8000))) guestConnect();
-    send(link, { t: 'ping' });
+    if (now - lastHeard > (isRelay(link) ? CONFIG.RELAY_LOST_MS : CONFIG.LOST_MS)) setLost();
+    if (lost && ((retryAt && now > retryAt) || (noWay && now - attemptAt > 3500) || (!retryAt && now - Math.max(attemptAt, lastHeard) > 8000))) return guestConnect();
+    if (!isRelay(link) || now - lastPing > 1900) { lastPing = now; send(link, { t: 'ping' }); }
   }
 }
 function fail(msg) {
@@ -233,32 +416,31 @@ function fail(msg) {
 }
 
 /* ---- 방장 ---- */
+function openRoom() {
+  creating = false; me.id = 's' + rid().slice(0, 6);
+  G = newGame(); G.players = [{ id: me.id, secret: me.secret, name: me.name }];
+  screen = 'room'; saveSession(); hostRelayTick(Date.now()); publish();
+}
 function hostOpen() {
-  dropPeer(); const ok = guard();
+  const old = peer; peer = null; try { old?.destroy(); } catch {}   // 우회로 들어온 친구의 연결은 그대로 둡니다.
   attemptAt = Date.now();
-  const p = peer = new Peer(hostPeerId(), { debug: 0 });
-  p.on('open', ok(() => {
-    if (creating) {
-      creating = false; me.id = 's' + rid().slice(0, 6);
-      G = newGame(); G.players = [{ id: me.id, secret: me.secret, name: me.name }];
-      screen = 'room'; saveSession(); publish();
-    }
-    render();
-  }));
+  if (typeof Peer === 'undefined') { if (creating) canRelay ? openRoom() : fail(MSG.server); return; }
+  const p = peer = new Peer(hostPeerId(), { debug: 0 }), ok = (fn) => (...a) => { if (peer === p && session) fn(...a); };
+  p.on('open', ok(() => { if (creating) openRoom(); render(); }));
   p.on('connection', ok(accept));
   p.on('error', ok((e) => {
-    if (e.type === 'browser-incompatible') return fail(MSG.old);
     if (!creating) return;                       // 이미 연 방은 hostNetTick이 다시 엽니다.
     if (e.type === 'unavailable-id') { session.code = newCode(); hostOpen(); }
-    else fail(MSG.server);
+    else if (canRelay && navigator.onLine !== false) openRoom();   // 연결 서버가 멈췄으면 우회 연결로만 방을 엽니다.
+    else fail(e.type === 'browser-incompatible' ? MSG.old : MSG.server);
   }));
 }
 function accept(c) {
-  const ok = guard();
+  const s = session, ok = (fn) => (...a) => { if (session === s && G) fn(...a); };
   const who = () => [...conns].find(([, x]) => x.c === c)?.[0];
   const late = setTimeout(() => { if (!who()) c.close(); }, 10000);
   c.on('data', ok((raw) => {
-    const m = parse(raw); if (!m || !G) return;
+    const m = parse(raw); if (!m) return;
     if (m.t === 'hello') { clearTimeout(late); return hello(c, m); }
     const id = who(); if (!id) return;
     conns.get(id).seen = Date.now();
@@ -300,10 +482,11 @@ function gone(id) {
 const isOnline = (id) => id === me.id || conns.has(id) || isBot(id);
 function hostNetTick(now, gap) {
   if (session.solo) return;
-  if (creating) { if (now - connectAt > CONFIG.CONNECT_MS) fail(MSG.timeout); return; }
+  if (creating) { if (now - connectAt > CONFIG.CONNECT_MS) canRelay ? openRoom() : fail(MSG.timeout); return; }
+  hostRelayTick(now);
   if (gap > 3000) conns.forEach((x) => { x.seen = now; });
-  [...conns].forEach(([id, x]) => { if (now - x.seen > 6000) gone(id); });
-  conns.forEach((x) => send(x.c, { t: 'beat', now }));
+  [...conns].forEach(([id, x]) => { if (now - x.seen > (isRelay(x.c) ? 10000 : 6000)) gone(id); });
+  conns.forEach((x) => { if (isRelay(x.c) && now - (x.beat || 0) < 1900) return; x.beat = now; send(x.c, { t: 'beat', now }); });
   // 새로고침 직후에는 이전 ID가 잠시 남아 있을 수 있어 열릴 때까지 다시 시도합니다.
   if (!peer || peer.destroyed) { if (now - attemptAt > 1500) hostOpen(); }
   else if (peer.disconnected && now - attemptAt > 2500) { attemptAt = now; try { peer.reconnect(); } catch {} }
@@ -314,8 +497,9 @@ const newCode = () => Array.from({ length: 4 }, () => CODE_CHARS[randInt(CODE_CH
 function saveSession() { store.set('roomCode', session.code); store.set('isHost', isHost()); store.set('solo', !!session.solo); store.set('savedAt', Date.now()); }
 function leaveRoom() {
   if (isHost()) conns.forEach((x) => send(x.c, { t: 'closed' })); else send(link, { t: 'bye' });
-  netSeq++; const p = peer; peer = link = null; conns.clear();
-  if (p) setTimeout(() => { try { p.destroy(); } catch {} }, 400);   // 마지막 메시지가 나갈 시간
+  const p = peer, socks = [...hostRelays.values(), ...(guestRelay?.socks || [])];
+  peer = link = guestRelay = null; conns.clear(); hostRelays = new Map(); relayGuests = new Map();
+  setTimeout(() => { try { p?.destroy(); } catch {} socks.forEach((m) => m.close()); }, 700);   // 마지막 메시지가 나갈 시간
   ['roomCode', 'isHost', 'solo', 'savedAt', 'host'].forEach(store.del);
   session = G = pub = priv = pending = modal = me.id = null; online = new Set(); clock = [];
   creating = lost = hostClosed = editing = false; selected = hintTarget = hintEmoji = null; lastPhaseKey = ''; lastHintCount = 0;
@@ -698,7 +882,7 @@ function put(sel, html) {
 }
 
 function viewLobby() {
-  const notice = typeof Peer === 'undefined' ? '연결 모듈을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.' : '';
+  const notice = typeof Peer === 'undefined' && !canRelay ? '연결 모듈을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.' : '';
   return `<main class="flex min-h-[92dvh] flex-col justify-center gap-8 px-6 py-10">
     <header>
       <h1 class="text-5xl font-extrabold tracking-tight">4인 마피아</h1>
@@ -723,7 +907,7 @@ function viewLobby() {
 function viewConnecting() {
   if (screen === 'replaced') return `<main class="flex min-h-[92dvh] flex-col justify-center gap-6 px-6"><h1 class="text-2xl font-bold">다른 탭에서 게임을 열었습니다</h1><p class="text-mute">한 기기에서는 탭 하나로만 참가할 수 있습니다.</p><button data-act="reload" class="${btn.main}">이 탭에서 계속하기</button></main>`;
   if (screen === 'error') return `<main class="flex min-h-[92dvh] flex-col justify-center gap-6 px-6"><h1 class="text-2xl font-bold">연결하지 못했습니다</h1><p role="alert" class="leading-relaxed text-mute">${esc(errorMsg)}</p><div class="space-y-3"><button data-act="retry" class="${btn.main}">다시 시도</button><button data-act="leave-now" class="${btn.sub}">로비로 돌아가기</button></div></main>`;
-  return `<main class="flex min-h-[92dvh] flex-col items-center justify-center gap-6 px-6 text-center"><div class="spinner" aria-hidden="true"></div><div role="status"><h1 class="text-2xl font-bold">연결 중...</h1><p class="mt-2 text-mute">${esc(connectMsg)}</p></div><p class="text-sm leading-relaxed text-mute">공용 와이파이에서는 연결이 느리거나 막힐 수 있습니다.<br>10초가 지나도 안 되면 LTE/5G로 바꿔 주세요.</p><button data-act="leave-now" class="${btn.sub} max-w-60">취소</button></main>`;
+  return `<main class="flex min-h-[92dvh] flex-col items-center justify-center gap-6 px-6 text-center"><div class="spinner" aria-hidden="true"></div><div role="status"><h1 class="text-2xl font-bold">연결 중...</h1><p class="mt-2 text-mute">${esc(connectMsg)}</p></div><p class="text-sm leading-relaxed text-mute">직접 연결이 막힌 통신망이면 자동으로 우회 연결을 시도합니다.<br>10초가 지나도 안 되면 와이파이와 LTE/5G를 바꿔 보세요.</p><button data-act="leave-now" class="${btn.sub} max-w-60">취소</button></main>`;
 }
 
 function viewRoom() {
@@ -741,7 +925,7 @@ function viewRoom() {
 }
 
 function warning() {
-  if (!isHost() || session.solo || peer?.open || (pub.phase !== 'lobby' && pub.players.every((p) => online.has(p.id)))) return '';
+  if (!isHost() || session.solo || peer?.open || [...hostRelays.values()].some((m) => m.up) || (pub.phase !== 'lobby' && pub.players.every((p) => online.has(p.id)))) return '';
   return '방을 다시 여는 중입니다. 잠시 뒤 친구들이 자동으로 돌아옵니다.';
 }
 function lostCard() {
@@ -1123,7 +1307,7 @@ function resume() {
 document.addEventListener('visibilitychange', resume);
 addEventListener('online', resume);
 /* 새로고침·탭 닫기를 상대에게 바로 알립니다. */
-addEventListener('pagehide', () => { if (isHost()) { persist(); conns.forEach((x) => send(x.c, { t: 'bye' })); } else send(link, { t: 'bye' }); });
+addEventListener('pagehide', () => { if (isHost()) { persist(); conns.forEach((x) => { send(x.c, { t: 'bye' }); if (isRelay(x.c)) x.c.close(); }); } else { send(link, { t: 'bye' }); if (isRelay(link)) link.close(); } });
 addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
 
 const tabId = rid();
@@ -1154,7 +1338,7 @@ setInterval(tickTimer, 200);
 (function boot() {
   render();
   const solo = !!store.get('solo');
-  if (typeof Peer === 'undefined' && !solo) return;
+  if (typeof Peer === 'undefined' && !canRelay && !solo) return;
   const code = solo ? 'SOLO' : cleanCode(store.get('roomCode')), saved = store.get('host'), wasHost = !!store.get('isHost');
   if (code.length !== 4 || Date.now() - (store.get('savedAt') || 0) > CONFIG.SESSION_TTL_MS || (wasHost && !saved?.G)) return;
   if (!wasHost && codeInput && codeInput !== code) return;  // 새 초대 링크가 우선
