@@ -1,0 +1,1174 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1017">
+<meta name="color-scheme" content="dark">
+<title>4인 마피아</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230d1017'/><path d='M21 21A9 9 0 1 1 15 7a7 7 0 0 0 6 14z' fill='%23f2b84b'/></svg>">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style type="text/tailwindcss">
+  @theme {
+    --color-bg: #0d1017;
+    --color-panel: #171b25;
+    --color-line: #2a303e;
+    --color-ink: #eceef3;
+    --color-mute: #98a0b1;
+    --color-lamp: #f2b84b;
+    --color-blood: #f0695f;
+    --color-leaf: #6cc79a;
+    --font-sans: "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", "Noto Sans CJK KR", system-ui, sans-serif;
+  }
+</style>
+<style>
+  html, body { background: #0d1017; color: #eceef3; }
+  body { -webkit-tap-highlight-color: transparent; word-break: keep-all; overflow-wrap: anywhere; overscroll-behavior-y: none; }
+  button { touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #f2b84b; outline-offset: 2px; }
+  #app { min-height: 100dvh; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  #shield { transition: opacity .25s; }
+  .floaty { animation: floaty 2s ease-out forwards; }
+  .spinner { width: 44px; height: 44px; border-radius: 99px; border: 4px solid #2a303e; border-top-color: #f2b84b; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg) } }
+  @keyframes floaty { 0% { transform: translateY(0); opacity: 0 } 12% { opacity: 1 } 75% { opacity: 1 } 100% { transform: translateY(-70px); opacity: 0 } }
+  .breathe { animation: breathe 2.8s ease-in-out infinite; }
+  @keyframes breathe { 0%, 100% { opacity: .45; transform: scale(.94) } 50% { opacity: 1; transform: scale(1) } }
+  .dots i { display: inline-block; width: 7px; height: 7px; margin: 0 4px; border-radius: 99px; background: #f2b84b; animation: dot 1.5s ease-in-out infinite; }
+  .dots i:nth-child(2) { animation-delay: .2s } .dots i:nth-child(3) { animation-delay: .4s }
+  @keyframes dot { 0%, 70%, 100% { opacity: .2 } 35% { opacity: 1 } }
+  [data-hold] { touch-action: none; -webkit-touch-callout: none; }
+  @media (prefers-reduced-motion: reduce) { .breathe { animation-name: dot } .floaty { animation-name: fadeonly } #shield { transition: none } @keyframes fadeonly { 0%, 80% { opacity: 1 } 100% { opacity: 0 } } }
+</style>
+</head>
+<body class="font-sans antialiased">
+<div id="app" class="mx-auto flex w-full max-w-[480px] flex-col"></div>
+<div id="floats" class="pointer-events-none fixed inset-0 z-30 overflow-hidden" aria-hidden="true"></div>
+<div id="modal"></div>
+<div id="peek" class="pointer-events-none fixed inset-x-0 top-16 z-40 mx-auto max-w-[480px] px-4"></div>
+<div id="shield" class="pointer-events-none fixed inset-0 z-50 grid place-items-center bg-bg opacity-0" aria-hidden="true"></div>
+<div id="toast" role="status" aria-live="polite" class="pointer-events-none fixed inset-x-0 top-20 z-[60] mx-auto max-w-[480px] px-6 text-center"></div>
+
+<script>
+/* ============================================================
+   1. 설정 — API 키나 서버가 필요 없습니다. 이 파일만 올리면 됩니다.
+   ============================================================ */
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';  // O/0, I/1 제외
+const CONFIG = {
+  PLAYERS: 4,
+  DAY_OPTIONS: [60, 90, 120, 180],  // 토론 시간 선택지(초)
+  DAY_DEFAULT: 120,
+  VOTE_SEC: 45,                     // 시간 내 미투표 → 기권
+  NIGHT_SEC: 60,                    // 시간 내 미제출 → 행동 없음 (접속이 끊긴 사람 대비)
+  TALK_MAX: 3,                      // 봇이 있는 판에서 낮마다 할 수 있는 한마디 수
+  CONNECT_MS: 10000,                // 입장 시도 제한 시간
+  LOST_MS: 2000,                    // 방장 소식이 이만큼 없으면 '연결 끊김' 안내(3초 안에 표시)
+  SHIELD_MS: 500,                   // 페이즈 전환 시 터치 차단
+  SESSION_TTL_MS: 6 * 3600 * 1000,
+};
+
+const ROLES = {
+  mafia:     { name: '마피아', icon: '🔪', side: '마피아 진영', desc: '2라운드 밤부터 한 명을 습격합니다. 생존자가 2명 이하가 되면 승리합니다.' },
+  detective: { name: '탐정',   icon: '🔎', side: '시민 진영',   desc: '밤마다 한 명을 조사해 마피아인지 아닌지 알아냅니다.' },
+  doctor:    { name: '의사',   icon: '💊', side: '시민 진영',   desc: '밤마다 한 명을 골라 마피아의 습격에서 지킵니다.' },
+  liar:      { name: '거짓말쟁이', icon: '🤡', side: '단독 승리', desc: '낮 투표로 처형당하면 혼자 승리합니다. 밤에 습격당하면 그냥 탈락합니다.' },
+  citizen:   { name: '시민',   icon: '🙂', side: '시민 진영',   desc: '특수 능력은 없습니다. 대화와 투표로 마피아를 찾아내세요.' },
+};
+/* 봇전 인원별 마피아 수. 탐정·의사는 한 명씩, 나머지는 시민입니다. */
+const MAFIA_COUNT = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 2 };
+const sizeOf = (o) => o?.size || CONFIG.PLAYERS;
+/* 거짓말쟁이는 4인에서는 의사, 5인부터는 시민 한 명을 대신합니다. */
+const noDoctor = (o) => o.useLiarMode && sizeOf(o) === 4;
+function rolesFor(o) {
+  const n = sizeOf(o), deck = Array(MAFIA_COUNT[n]).fill('mafia').concat('detective');
+  if (!noDoctor(o)) deck.push('doctor');
+  if (o.useLiarMode) deck.push('liar');
+  while (deck.length < n) deck.push('citizen');
+  return deck;
+}
+const EMOJIS = ['👍', '👎', '❓', '😂', '😱'];
+const HINTS = ['👍', '👎', '❓'];
+
+/* ============================================================
+   2. 공통 유틸
+   ============================================================ */
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const rid = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const randInt = (n) => { const lim = Math.floor(2 ** 32 / n) * n; let x; do { x = crypto.getRandomValues(new Uint32Array(1))[0]; } while (x >= lim); return x % n; };
+const shuffle = (a) => { a = [...a]; for (let i = a.length - 1; i > 0; i--) { const j = randInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const vibrate = (p) => { try { navigator.vibrate && navigator.vibrate(p); } catch {} };
+const fmt = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+
+// 주소에 ?tab=2 를 붙이면 저장 공간이 분리되어, 한 브라우저에서 여러 명으로 테스트할 수 있습니다.
+const params = new URLSearchParams(location.search);
+const NS = 'mafia4:' + (params.get('tab') || '') + ':';
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(NS + k)); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(NS + k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem(NS + k); } catch {} },
+};
+
+/* ============================================================
+   3. 클라이언트 상태
+   playerId는 재접속 때 본인임을 증명하는 비밀 값이라 방장에게만 보냅니다.
+   다른 사람에게는 방장이 정한 좌석 ID(me.id)만 보입니다.
+   ============================================================ */
+const me = { secret: store.get('playerId') || rid() + rid(), id: null, name: store.get('nickname') || '' };
+store.set('playerId', me.secret);
+
+let session = null;          // { code, isHost }
+let screen = 'lobby';        // lobby | connecting | room | error | replaced
+let connectMsg = '', errorMsg = '';
+let pub = null;              // 방장이 모두에게 보낸 공개 상태
+let priv = null;             // 나에게만 온 비공개 상태 { role, investigationResult, ... }
+let online = new Set();
+let deadline = 0, clock = [];
+let selected = null, hintTarget = null, hintEmoji = null;
+let editing = false;         // 밤 선택 변경 중
+let talkTarget = null;       // 한마디 대상
+let pending = null;          // 방장이 확인할 때까지 재전송할 행동
+let modal = null;            // role(게임 시작 때 한 번) | leave
+let lobbyErr = '';
+let lockUntil = 0, lastPhaseKey = '', lastHintCount = 0;
+const cleanCode = (s) => String(s || '').toUpperCase().split('').filter((c) => CODE_CHARS.includes(c)).join('').slice(0, 4);
+let codeInput = cleanCode(params.get('room'));
+
+const phaseKey = (p) => p ? `${p.gameId}|${p.round}|${p.phase}` : '';
+const isHost = () => !!session?.isHost;
+const amAlive = () => !!pub?.aliveIds.includes(me.id);
+const nameOf = (id) => pub?.players.find((p) => p.id === id)?.name ?? '?';
+const myPriv_ = () => (priv && pub && priv.gameId === pub.gameId ? priv : null);
+const mine = () => { const p = myPriv_(); return p && p.phaseKey === phaseKey(pub) ? p.mine : {}; };
+
+/* ============================================================
+   4. 네트워크 (PeerJS)
+   방장 Peer ID는 mafia4-room-{코드}. 게스트는 방장하고만 연결됩니다.
+   ============================================================ */
+let peer = null, link = null, netSeq = 0;   // link: 게스트가 방장과 맺은 연결
+const conns = new Map();                    // 방장: 좌석 ID → { c, seen }
+let creating = false, restoring = false, connectAt = 0, attemptAt = 0, retryAt = 0;
+let lastHeard = 0, lost = false, hostClosed = false;
+const hostPeerId = () => 'mafia4-room-' + session.code;
+const send = (c, msg) => { try { if (c?.open) c.send(JSON.stringify(msg)); } catch (e) { console.warn(e); } };
+const parse = (raw) => { try { const m = JSON.parse(raw); return m && typeof m === 'object' ? m : null; } catch { return null; } };
+const MSG = {
+  timeout: '연결이 10초 넘게 걸리고 있습니다. LTE/5G로 전환 후 다시 시도해 주세요.',
+  none: '방을 찾을 수 없습니다. 코드를 확인하거나 방장이 접속해 있는지 물어봐 주세요.',
+  server: '연결 서버에 접속하지 못했습니다. 인터넷 상태를 확인하고 다시 시도해 주세요.',
+  old: '이 브라우저는 실시간 연결을 지원하지 않습니다. Chrome이나 Safari로 열어 주세요.',
+  full: '방이 가득 찼습니다. (4/4)',
+  playing: '이미 게임이 진행 중인 방입니다.',
+};
+
+function dropPeer() {
+  netSeq++; const p = peer; peer = link = null; conns.clear();
+  if (p) { try { p.destroy(); } catch {} }
+}
+/* 이전 연결에서 늦게 도착한 이벤트는 무시합니다. */
+const guard = () => { const seq = netSeq; return (fn) => (...a) => { if (seq === netSeq && session) fn(...a); }; };
+
+/* ---- 게스트 ---- */
+function guestConnect() {
+  dropPeer(); const ok = guard();
+  attemptAt = Date.now(); retryAt = 0;
+  const p = peer = new Peer({ debug: 0 });
+  p.on('open', ok(() => {
+    const c = link = p.connect(hostPeerId(), { reliable: true });
+    c.on('open', ok(() => send(c, { t: 'hello', playerId: me.secret, nickname: me.name })));
+    c.on('data', ok((raw) => { const m = parse(raw); if (m) { lastHeard = Date.now(); onHostMessage(m); } }));
+    c.on('close', ok(linkLost));
+    c.on('error', ok(linkLost));
+  }));
+  if (screen === 'connecting' && !restoring) probeRoom(ok);
+  p.on('error', ok((e) => {
+    if (e.type === 'browser-incompatible') return fail(MSG.old);
+    if (link?.open) return;  // 중계 서버만 끊긴 경우 — 방장과의 직접 연결은 살아 있음
+    if (screen === 'connecting' && !restoring) return fail(e.type === 'peer-unavailable' ? MSG.none : MSG.server);
+    linkLost();
+  }));
+}
+/* 없는 방에 접속하면 서버가 몇 초 뒤에야 알려 줍니다. 그래서 방장 ID로 잠깐 등록해 봅니다.
+   등록이 되면 그 ID를 쓰는 방장이 없다는 뜻이므로 바로 '방 없음'을 안내합니다. */
+function probeRoom(ok) {
+  const q = new Peer(hostPeerId(), { debug: 0 });
+  const stop = () => setTimeout(() => { try { q.destroy(); } catch {} }, 0);
+  q.on('open', () => { stop(); ok(() => { if (screen === 'connecting') fail(MSG.none); })(); });
+  q.on('error', stop);
+  setTimeout(stop, 5000);
+}
+function linkLost() {
+  link = null; retryAt = Date.now() + 1500;
+  if (screen === 'room') setLost();
+}
+function setLost() {
+  if (lost) return;
+  lost = true; hidePeek(); vibrate(80); toast('방장과 연결이 끊겼습니다.'); render();
+}
+function onHostMessage(m) {
+  if (m.t === 'beat') { syncClock(m.now); if (lost && pub && link?.open) { lost = false; render(); } }
+  else if (m.t === 'welcome') me.id = m.id;
+  else if (m.t === 'private') { priv = m.p; if (pub) afterUpdate(); }
+  else if (m.t === 'state') onState(m.s);
+  else if (m.t === 'reject') fail(MSG[m.reason] || MSG.full);
+  else if (m.t === 'bye') { linkLost(); }
+  else if (m.t === 'closed') { hostClosed = true; dropPeer(); if (screen === 'room') setLost(); else fail(MSG.none); }
+  else if (m.t === 'emoji') onEmoji(m);
+}
+function guestTick(now, gap) {
+  if (gap > 3000) lastHeard = Math.max(lastHeard, now - 1500);  // 내 화면이 꺼져 있던 것이므로 잠시 유예
+  if (screen === 'connecting') {
+    if (now - connectAt > CONFIG.CONNECT_MS) return fail(restoring && retryAt ? MSG.none : MSG.timeout);
+    if (retryAt && now > retryAt) guestConnect();
+  } else if (screen === 'room' && !hostClosed) {
+    if (now - lastHeard > CONFIG.LOST_MS) setLost();
+    if (lost && ((retryAt && now > retryAt) || (!retryAt && now - Math.max(attemptAt, lastHeard) > 8000))) guestConnect();
+    send(link, { t: 'ping' });
+  }
+}
+function fail(msg) {
+  dropPeer(); clearTimeout(fail.t); creating = false;
+  screen = 'error'; errorMsg = msg; toast(msg); render();
+}
+
+/* ---- 방장 ---- */
+function hostOpen() {
+  dropPeer(); const ok = guard();
+  attemptAt = Date.now();
+  const p = peer = new Peer(hostPeerId(), { debug: 0 });
+  p.on('open', ok(() => {
+    if (creating) {
+      creating = false; me.id = 's' + rid().slice(0, 6);
+      G = newGame(); G.players = [{ id: me.id, secret: me.secret, name: me.name }];
+      screen = 'room'; saveSession(); publish();
+    }
+    render();
+  }));
+  p.on('connection', ok(accept));
+  p.on('error', ok((e) => {
+    if (e.type === 'browser-incompatible') return fail(MSG.old);
+    if (!creating) return;                       // 이미 연 방은 hostNetTick이 다시 엽니다.
+    if (e.type === 'unavailable-id') { session.code = newCode(); hostOpen(); }
+    else fail(MSG.server);
+  }));
+}
+function accept(c) {
+  const ok = guard();
+  const who = () => [...conns].find(([, x]) => x.c === c)?.[0];
+  const late = setTimeout(() => { if (!who()) c.close(); }, 10000);
+  c.on('data', ok((raw) => {
+    const m = parse(raw); if (!m || !G) return;
+    if (m.t === 'hello') { clearTimeout(late); return hello(c, m); }
+    const id = who(); if (!id) return;
+    conns.get(id).seen = Date.now();
+    if (m.t === 'ping') return;
+    if (m.t === 'bye') return gone(id);
+    if (m.t === 'emoji') { const e = { t: 'emoji', from: id, i: m.i }; conns.forEach((x, k) => { if (k !== id) send(x.c, e); }); return onEmoji(e); }
+    hostHandle(id, m);
+  }));
+  const end = ok(() => { const id = who(); if (id) gone(id); });
+  c.on('close', end); c.on('error', end);
+}
+function hello(c, m) {
+  if (typeof m.playerId !== 'string' || m.playerId.length < 8 || m.playerId === me.secret) return c.close();
+  let p = G.players.find((x) => x.secret === m.playerId);
+  if (!p) {
+    // 대기실이 봇으로 차 있으면 봇 하나가 자리를 비켜 줍니다.
+    if (G.phase === 'lobby' && G.players.length >= CONFIG.PLAYERS) { const b = G.players.findLastIndex((x) => x.bot); if (b >= 0) G.players.splice(b, 1); }
+    const reason = G.phase !== 'lobby' ? 'playing' : G.players.length >= CONFIG.PLAYERS ? 'full' : '';
+    if (reason) { send(c, { t: 'reject', reason }); setTimeout(() => c.close(), 600); return; }
+    const base = String(m.nickname || '').trim().slice(0, 8) || '손님';
+    let name = base, n = 2;
+    while (G.players.some((x) => x.name === name)) name = base + n++;
+    p = { id: 's' + rid().slice(0, 6), secret: m.playerId, name };
+    G.players.push(p);
+  }
+  const old = conns.get(p.id);
+  conns.set(p.id, { c, seen: Date.now() });      // 같은 playerId면 새 연결로 교체
+  if (old && old.c !== c) old.c.close();
+  send(c, { t: 'welcome', id: p.id });
+  sendPrivate(p.id);                              // 역할·조사 결과·내 제출 상태 복구
+  publish();
+}
+function gone(id) {
+  const x = conns.get(id); if (!x) return;
+  conns.delete(id); setTimeout(() => { try { x.c.close(); } catch {} }, 0);
+  if (G.phase === 'lobby') G.players = G.players.filter((p) => p.id !== id);
+  publish();
+}
+const isOnline = (id) => id === me.id || conns.has(id) || isBot(id);
+function hostNetTick(now, gap) {
+  if (session.solo) return;
+  if (creating) { if (now - connectAt > CONFIG.CONNECT_MS) fail(MSG.timeout); return; }
+  if (gap > 3000) conns.forEach((x) => { x.seen = now; });
+  [...conns].forEach(([id, x]) => { if (now - x.seen > 6000) gone(id); });
+  conns.forEach((x) => send(x.c, { t: 'beat', now }));
+  // 새로고침 직후에는 이전 ID가 잠시 남아 있을 수 있어 열릴 때까지 다시 시도합니다.
+  if (!peer || peer.destroyed) { if (now - attemptAt > 1500) hostOpen(); }
+  else if (peer.disconnected && now - attemptAt > 2500) { attemptAt = now; try { peer.reconnect(); } catch {} }
+}
+
+/* ---- 공통 ---- */
+const newCode = () => Array.from({ length: 4 }, () => CODE_CHARS[randInt(CODE_CHARS.length)]).join('');
+function saveSession() { store.set('roomCode', session.code); store.set('isHost', isHost()); store.set('solo', !!session.solo); store.set('savedAt', Date.now()); }
+function leaveRoom() {
+  if (isHost()) conns.forEach((x) => send(x.c, { t: 'closed' })); else send(link, { t: 'bye' });
+  netSeq++; const p = peer; peer = link = null; conns.clear();
+  if (p) setTimeout(() => { try { p.destroy(); } catch {} }, 400);   // 마지막 메시지가 나갈 시간
+  ['roomCode', 'isHost', 'solo', 'savedAt', 'host'].forEach(store.del);
+  session = G = pub = priv = pending = modal = me.id = null; online = new Set(); clock = [];
+  creating = lost = hostClosed = editing = false; selected = hintTarget = hintEmoji = null; lastPhaseKey = ''; lastHintCount = 0;
+  screen = 'lobby'; lobbyErr = ''; codeInput = ''; hidePeek(); render();
+}
+/* 플레이어 → 방장 */
+function sendAction(body) { if (isHost()) hostHandle(me.id, body); else send(link, body); }
+function submit(body) {
+  pending = { key: phaseKey(pub), body: { ...body, key: phaseKey(pub) }, at: Date.now() };
+  sendAction(pending.body); vibrate(20); render();
+}
+function pendingDone() {
+  const m = myPriv_()?.mine; if (!pending || !m) return false;
+  const t = pending.body.t;
+  if (t === 'hint') return m.hintUsed;
+  if (phaseKey(pub) !== pending.key) return true;
+  if (myPriv_().phaseKey !== pending.key) return false;
+  return t === 'skip' ? m.skip === pending.body.on : t === 'night' ? m.night === pending.body.target : t in m;
+}
+/* 타이머는 방장이 정한 phaseEndsAt(Unix ms)만 기준으로 삼습니다.
+   휴대폰마다 시계가 조금씩 달라서, 방장 시계와의 차이를 재서 보정합니다. */
+function syncClock(hostNow) {
+  if (!isHost()) clock = [...clock, Date.now() - hostNow].slice(-20);
+  deadline = pub?.phaseEndsAt ? pub.phaseEndsAt + (isHost() || !clock.length ? 0 : Math.min(...clock)) : 0;
+}
+function onState(s) {
+  if (!s || !Array.isArray(s.players)) return;
+  pub = s; online = new Set(s.onlineIds); syncClock(s.now);
+  if (!isHost()) { lost = false; if (screen !== 'room') { screen = 'room'; restoring = false; saveSession(); } }
+  afterUpdate();
+}
+function afterUpdate() {
+  if (!pub) return;
+  if (pendingDone()) pending = null;
+  const key = phaseKey(pub);
+  if (key !== lastPhaseKey) {
+    const first = !lastPhaseKey; lastPhaseKey = key;
+    selected = talkTarget = null; editing = false; hidePeek();
+    if (pending && pending.body.t !== 'hint') pending = null;
+    if (pub.phase === 'lobby') { modal = null; hintTarget = hintEmoji = null; lastHintCount = 0; }
+    if (!first) { showShield(); vibrate(pub.phase === 'result' ? [80, 60, 80, 60, 200] : [60, 40, 60]); }
+    if (pub.phase !== 'lobby') keepAwake();
+    if (pub.phase === 'result') modal = null;
+    scrollTo(0, 0);
+  }
+  if (pub.ghostHints.length > lastHintCount) vibrate(120);
+  lastHintCount = pub.ghostHints.length;
+  if (myPriv_()?.role && pub.phase !== 'result' && store.get('seenGame') !== pub.gameId) { store.set('seenGame', pub.gameId); modal = 'role'; }
+  render();
+}
+
+/* ============================================================
+   5. 방장 전용: 게임 마스터
+   G에는 모든 비밀이 들어 있으며 이 브라우저 밖으로는 나가지 않습니다.
+   ============================================================ */
+let G = null;
+function newGame(prev) {
+  return {
+    gameId: rid(), phase: 'lobby', round: 0, players: prev?.players || [],
+    options: prev?.options || { allowSelfHeal: false, hideDeathRole: false, useLiarMode: false, daySec: CONFIG.DAY_DEFAULT, size: CONFIG.PLAYERS },
+    roles: {}, alive: [], deadline: 0, total: 0, night: {}, votes: {}, skips: [],
+    ghostHints: [], talks: [], hintUsed: [], publicLogs: [], timeline: [], found: [], winner: null,
+  };
+}
+const persist = () => { if (G) store.set('host', { G, savedAt: Date.now() }); };
+const gKey = () => phaseKey(G);
+
+function publicState() {
+  const need = G.alive.length, over = G.phase === 'result';
+  const dead = G.players.filter((p) => need && !G.alive.includes(p.id));
+  return {
+    gameId: G.gameId, phase: G.phase, round: G.round, hostId: me.id,
+    players: G.players.map(({ id, name, bot }) => ({ id, name, bot: !!bot })), onlineIds: G.players.map((p) => p.id).filter(isOnline),
+    aliveIds: G.alive, phaseEndsAt: G.deadline, now: Date.now(), timer: G.total, options: G.options,
+    done: Object.keys(G.phase === 'night' ? G.night : G.phase === 'vote' ? G.votes : {}).length, need,
+    skipCount: G.skips.length, skipNeed: Math.floor(need / 2) + 1,
+    ghostHints: G.ghostHints, publicLogs: G.publicLogs, talks: G.talks.filter((t) => over || t.round === G.round),
+    // 탈락자 역할은 hideDeathRole이 꺼져 있을 때만, 전체 역할과 상세 기록은 결과 화면에서만 공개
+    deadRoles: G.options.hideDeathRole ? {} : Object.fromEntries(dead.map((p) => [p.id, G.roles[p.id]])),
+    winner: G.winner, roles: over ? G.roles : null, timeline: over ? G.timeline : null,
+  };
+}
+function sendPrivate(id) {
+  if (!G || G.phase === 'lobby') return;
+  const m = { hintUsed: G.hintUsed.includes(id) };
+  if (G.phase === 'night' && id in G.night) m.night = G.night[id].target;
+  if (G.phase === 'vote' && id in G.votes) m.vote = G.votes[id].target;
+  if (G.phase === 'day') m.skip = G.skips.includes(id);
+  const p = { gameId: G.gameId, phaseKey: gKey(), role: G.roles[id] || null, investigationResult: G.roles[id] === 'detective' ? G.found : [], mine: m,
+    mates: matesOf(id), matePicks: G.phase === 'night' ? Object.fromEntries(matesOf(id).filter((x) => x in G.night).map((x) => [x, G.night[x].target])) : {} };
+  if (id === me.id) { priv = JSON.parse(JSON.stringify(p)); if (pub) afterUpdate(); }
+  else send(conns.get(id)?.c, { t: 'private', p });
+}
+function publish() {
+  if (!G) return;
+  persist();
+  const s = publicState();
+  conns.forEach((x) => send(x.c, { t: 'state', s }));
+  onState(JSON.parse(JSON.stringify(s)));
+}
+const publishAll = () => { G.players.forEach((p) => sendPrivate(p.id)); publish(); };
+
+function hostHandle(from, b) {
+  if (!G || !b || !G.players.some((p) => p.id === from)) return;
+  const alive = G.alive.includes(from);
+  const playing = ['night', 'day', 'vote'].includes(G.phase);
+
+  if (b.t === 'hint') {
+    if (playing && !alive && b.gameId === G.gameId && !G.hintUsed.includes(from) && G.alive.includes(b.target) && HINTS.includes(b.emoji)) {
+      G.hintUsed.push(from);
+      G.ghostHints.push({ round: G.round, target: b.target, emoji: b.emoji });
+      G.timeline.push({ type: 'hint', round: G.round, from, target: b.target, emoji: b.emoji, phase: G.phase, at: elapsed() });
+      publish();
+    }
+    sendPrivate(from); return;
+  }
+  if (b.key !== gKey() || !alive) { sendPrivate(from); return; }
+
+  if (b.t === 'night' && G.phase === 'night' && G.night[from]?.target !== b.target && nightTargets(G.roles[from], from, G.alive, G.options, matesOf(from)).includes(b.target)) {
+    G.night[from] = { target: b.target, at: elapsed() }; publish(); matesOf(from).forEach(sendPrivate);  // 다시 보내면 덮어씀(선택 변경)
+  } else if (b.t === 'vote' && G.phase === 'vote' && !(from in G.votes) && (b.target === null || (b.target !== from && G.alive.includes(b.target)))) {
+    G.votes[from] = { target: b.target, at: elapsed() }; publish();
+  } else if (b.t === 'skip' && G.phase === 'day') {
+    G.skips = G.skips.filter((x) => x !== from); if (b.on) G.skips.push(from); publish();
+  }
+  if (b.t === 'talk' && G.phase === 'day' && TALK[b.kind] && b.target !== from && G.alive.includes(b.target) && G.players.some((p) => p.bot)
+    && G.talks.filter((t) => t.round === G.round && t.from === from).length < CONFIG.TALK_MAX) {
+    const t = { round: G.round, from, kind: b.kind, target: b.target };
+    G.talks.push(t); publish(); botsHear(t);
+  }
+  sendPrivate(from);
+  if (G.phase === 'night' && G.alive.every((id) => id in G.night)) resolveNight();
+  else if (G.phase === 'vote' && G.alive.every((id) => id in G.votes)) resolveVote();
+  else if (G.phase === 'day' && G.skips.length > G.alive.length / 2) enter('vote');
+}
+const matesOf = (id) => G.roles[id] === 'mafia' ? G.players.map((p) => p.id).filter((x) => x !== id && G.roles[x] === 'mafia') : [];
+const elapsed = () => Math.max(0, Math.round(G.total - (G.deadline - Date.now()) / 1000));
+function nightTargets(role, self, alive, options, mates = []) {
+  return alive.filter((id) => (id !== self && !mates.includes(id)) || (role === 'doctor' && options.allowSelfHeal));
+}
+
+function startGame() {
+  if (!isHost() || !G || !['lobby', 'result'].includes(G.phase)) return;
+  if (G.players.length !== sizeOf(G.options) || !G.players.every((p) => isOnline(p.id))) return toast('모두 접속해야 시작할 수 있습니다.');
+  G = newGame(G);
+  const deck = shuffle(rolesFor(G.options));
+  G.players.forEach((p, i) => { G.roles[p.id] = deck[i]; });
+  G.alive = G.players.map((p) => p.id);
+  enter('night');
+}
+function enter(phase) {
+  if (phase === 'night') { G.round++; G.night = {}; }
+  if (phase === 'day') G.skips = [];
+  if (phase === 'vote') { G.timeline.push({ type: 'day', round: G.round, sec: Math.min(G.total, elapsed()), skipped: G.skips.length > G.alive.length / 2 }); G.votes = {}; }
+  G.phase = phase;
+  G.total = { night: CONFIG.NIGHT_SEC, day: G.options.daySec, vote: CONFIG.VOTE_SEC }[phase] || 0;
+  G.deadline = G.total ? Date.now() + G.total * 1000 : 0;
+  publishAll();
+}
+const log = (icon, text) => G.publicLogs.push({ round: G.round, icon, text });
+const nm = (id) => G.players.find((p) => p.id === id).name;
+const roleNote = (id) => G.options.hideDeathRole ? '' : ` 역할: ${ROLES[G.roles[id]].name}`;
+
+/* 마피아가 여럿이면 사람의 선택을 먼저 따르고, 봇뿐이면 다수결로 정합니다. */
+function mafiaTarget() {
+  const picks = G.alive.filter((id) => G.roles[id] === 'mafia' && G.night[id]).map((id) => ({ t: G.night[id].target, human: !isBot(id) }));
+  const pool = picks.some((p) => p.human) ? picks.filter((p) => p.human) : picks, n = {};
+  pool.forEach((p) => { n[p.t] = (n[p.t] || 0) + 1; });
+  return Object.entries(n).sort((a, b) => b[1] - a[1])[0]?.[0];
+}
+function resolveNight() {
+  const act = (role) => { const id = G.alive.find((x) => G.roles[x] === role); return id ? G.night[id]?.target : undefined; };
+  const attack = mafiaTarget(), guardId = act('doctor'), check = act('detective');
+  let dead = null, result;
+  if (check) G.found.push({ round: G.round, target: check, isMafia: G.roles[check] === 'mafia' });
+  if (G.round === 1) { result = '첫날 밤 — 습격 없음'; log('🌅', '첫날 밤은 조용히 지나갔습니다.'); }
+  else if (!attack) { result = '습격 없음'; log('🌅', '간밤에 아무 일도 없었습니다.'); }
+  else if (attack === guardId) { result = `의사가 ${nm(attack)}님을 지켜 냄`; log('💊', '습격이 있었지만 의사가 막아 냈습니다.'); }
+  else { dead = attack; result = `${nm(dead)}님 탈락`; log('💀', `간밤에 ${nm(dead)}님이 습격당해 탈락했습니다.${roleNote(dead)}`); }
+  G.timeline.push({ type: 'night', round: G.round, acts: G.alive.map((id) => ({ id, target: G.night[id]?.target ?? null, at: G.night[id]?.at ?? null })), result });
+  if (dead) G.alive = G.alive.filter((id) => id !== dead);
+  if (!finish()) enter('day');
+}
+function resolveVote() {
+  const tally = new Map();
+  G.alive.forEach((id) => { const t = G.votes[id]?.target ?? null; tally.set(t, (tally.get(t) || 0) + 1); });
+  const rank = [...tally].sort((a, b) => b[1] - a[1]);
+  const text = rank.map(([t, n]) => `${t ? nm(t) + '님' : '기권'} ${n}표`).join(' · ');
+  // 기권도 하나의 선택지로 셉니다. 최다가 동률이거나 기권이면 무효입니다.
+  const tie = rank.length > 1 && rank[0][1] === rank[1][1];
+  const out = !tie && rank[0][0] ? rank[0][0] : null;
+  const result = out ? `${nm(out)}님 탈락` : tie ? '동률 — 무효' : '기권이 가장 많아 무효';
+  if (out) log('⚖️', `투표로 ${nm(out)}님이 탈락했습니다. (${text})${roleNote(out)}`);
+  else log('⚖️', `${tie ? '동률이라' : '기권이 가장 많아'} 투표가 무효가 됐습니다. (${text})`);
+  G.timeline.push({ type: 'vote', round: G.round, votes: G.alive.map((id) => ({ id, target: G.votes[id]?.target ?? null, at: G.votes[id]?.at ?? null })), result });
+  if (out) G.alive = G.alive.filter((id) => id !== out);
+  // 거짓말쟁이는 낮 투표로 처형될 때만 단독 승리합니다.
+  if (out && G.roles[out] === 'liar') { G.winner = 'liar'; return enter('result'); }
+  if (!finish()) enter('night');
+}
+function finish() {
+  // 마피아가 나머지 생존자 수 이상이면 마피아 승리. 4인에서는 '생존자 2명 이하'와 같습니다.
+  const mafiaAlive = G.alive.filter((id) => G.roles[id] === 'mafia').length;
+  if (mafiaAlive && G.alive.length > mafiaAlive * 2) return false;
+  G.winner = mafiaAlive ? 'mafia' : 'citizen';
+  enter('result'); return true;
+}
+function hostTick(now, gap) {
+  if (!G) return;
+  // 방장 화면이 꺼지는 등으로 오래 멈췄다면 그만큼 제한 시간을 뒤로 미룹니다.
+  if (G.deadline && gap > 3000) { G.deadline += gap; publish(); }
+  if (now % 3000 < 500) persist();
+  if (G.deadline && now >= G.deadline) {
+    if (G.phase === 'night') resolveNight(); else if (G.phase === 'day') enter('vote'); else if (G.phase === 'vote') resolveVote();
+  }
+}
+
+/* ============================================================
+   5-2. 봇 (방장 브라우저에서 동작)
+   봇은 자기 역할과 모두에게 공개된 정보만 보고 판단합니다. 남의 역할은 참고하지 않습니다.
+   ============================================================ */
+const BOT_NAMES = ['로보', '삐삐', '또또', '두부', '모카', '콩이', '하루', '초코'];
+const TALK = {
+  suspect: { label: '의심돼요', text: (t) => `${t}님이 의심스러워요.` },
+  trust:   { label: '믿어요', text: (t) => `${t}님은 믿을 만해요.` },
+  mafia:   { label: '조사했어요: 마피아', text: (t) => `제가 탐정이에요. ${t}님이 마피아예요!` },
+  clean:   { label: '조사했어요: 아님', text: (t) => `제가 탐정이에요. ${t}님은 마피아가 아니에요.` },
+};
+const isBot = (id) => !!G?.players.find((p) => p.id === id)?.bot;
+const chance = (p) => Math.random() < p;
+const oneOf = (a) => a[randInt(a.length)];
+function addBot() {
+  if (G?.phase !== 'lobby' || G.players.length >= sizeOf(G.options)) return;
+  let name = BOT_NAMES.find((n) => !G.players.some((p) => p.name === n)) || '로보2';
+  G.players.push({ id: 'b' + rid().slice(0, 6), name, bot: true });
+}
+
+let botPlan = { key: '', start: 0, items: [], noise: {} };
+const planTalk = (id, now, a, b, pick) => botPlan.items.push({ id, at: now + a + Math.random() * (b - a), run: () => { const t = pick(); if (t) hostHandle(id, { t: 'talk', key: gKey(), kind: t[0], target: t[1] }); } });
+
+/* 탐정이 확신하는 마피아: 직접 조사했거나, 나머지를 모두 조사해 한 명만 남은 경우 */
+function knownMafia(id) {
+  const hit = G.found.find((f) => f.isMafia && G.alive.includes(f.target)); if (hit) return hit.target;
+  const left = G.alive.filter((x) => x !== id && !G.found.some((f) => f.target === x));
+  return left.length === 1 ? left[0] : null;
+}
+/* self가 다른 생존자를 얼마나 의심하는지 점수로 계산. self가 null이면 제삼자의 시선 */
+function suspicion(self) {
+  const role = self ? G.roles[self] : null, score = {};
+  const deadRole = G.options.hideDeathRole ? {} : Object.fromEntries(G.players.filter((p) => !G.alive.includes(p.id)).map((p) => [p.id, G.roles[p.id]]));
+  G.alive.filter((id) => id !== self).forEach((id) => { score[id] = botPlan.noise[(self || '') + id] ??= Math.random() * 1.3; });
+  const add = (id, n) => { if (id in score) score[id] += n; };
+  const claims = G.talks.filter((t) => t.kind === 'mafia' || t.kind === 'clean');
+  const claimers = [...new Set(claims.map((t) => t.from))];
+  const detectiveDead = Object.values(deadRole).includes('detective');
+  G.talks.forEach((t) => {
+    if (t.from === self) return;
+    if (t.kind === 'suspect') add(t.target, t.target === self ? 0 : 0.6);
+    if (t.kind === 'trust') add(t.target, -0.4);
+  });
+  claimers.forEach((who, i) => {
+    if (who === self) return;
+    let trust = claimers.length > 1 ? 0.5 : 1;
+    if (!G.alive.includes(who)) trust = deadRole[who] === 'detective' ? 12 : deadRole[who] ? 0 : trust * 2;
+    else if (detectiveDead) { trust = 0; add(who, 8); }
+    if (claimers.length > 1) add(who, i === 0 ? 0.9 : 1.3);
+    if (role === 'detective') { trust = 0; add(who, 20); }  // 내가 진짜 탐정
+    claims.filter((c) => c.from === who).forEach((c) => {
+      if (c.target === self && c.kind === 'mafia') { if (role !== 'mafia') add(who, 15); }  // 내가 아닌 걸 아니까 거짓말
+      else add(c.target, (c.kind === 'mafia' ? 1.5 : -1) * trust);
+    });
+  });
+  G.ghostHints.forEach((h) => add(h.target, ({ '👎': 2.5, '👍': -2, '❓': 0.6 })[h.emoji] * (detectiveDead ? 3 : 1)));
+  if (role === 'detective') G.found.forEach((f) => add(f.target, f.isMafia ? 100 : -100));
+  if (role === 'detective' && G.alive.includes(self)) { const m = knownMafia(self); if (m) add(m, 100); }
+  return Object.entries(score).sort((a, b) => b[1] - a[1]);
+}
+const claimersAlive = (self) => [...new Set(G.talks.filter((t) => t.kind === 'mafia' || t.kind === 'clean').map((t) => t.from))].filter((id) => id !== self && G.alive.includes(id));
+
+function botNight(id) {
+  const role = G.roles[id], ts = nightTargets(role, id, G.alive, G.options, matesOf(id)), rank = suspicion(id).map((x) => x[0]), claimed = claimersAlive(id);
+  if (role === 'mafia') {
+    const mate = matesOf(id).find((x) => G.night[x]); if (mate) return G.night[mate].target;   // 먼저 고른 동료를 따라감
+    const hunt = claimed.filter((x) => ts.includes(x));
+    return hunt.length && chance(0.9) ? oneOf(hunt) : oneOf(ts);
+  }
+  if (role === 'doctor') return claimed.length && chance(0.6) ? oneOf(claimed) : oneOf(ts);
+  if (role === 'detective') { const done = G.found.map((f) => f.target); return rank.find((x) => !done.includes(x)) || rank[0]; }
+  return rank[0];
+}
+function botVote(id) {
+  const role = G.roles[id], rank = suspicion(role === 'mafia' ? null : id).filter(([x]) => x !== id && !matesOf(id).includes(x));
+  // 네 명일 때는 근거가 약하면 기권합니다. 세 명이면 기회가 거의 없고, 인원이 많으면 여유가 있어 되도록 투표합니다.
+  const n = G.alive.length, need = role === 'mafia' ? (n === 3 ? -99 : 1.2) : n === 4 ? 1.8 : n === 3 ? 0.4 : 1.4;
+  return rank[0][1] >= need ? rank[0][0] : null;
+}
+function botSay(id) {
+  const role = G.roles[id], others = G.alive.filter((x) => x !== id && !matesOf(id).includes(x)), rank = suspicion(role === 'mafia' ? null : id).map((x) => x[0]).filter((x) => x !== id && !matesOf(id).includes(x));
+  if (role === 'detective') {
+    const bad = knownMafia(id), ok = G.found.filter((f) => !f.isMafia && G.alive.includes(f.target)).at(-1);
+    if (bad && (G.alive.length === 3 || chance(0.7))) return ['mafia', bad];  // 가끔은 습격이 두려워 숨김
+    if (ok && chance(0.5)) return ['clean', ok.target];
+  }
+  if (role === 'mafia' && !claimersAlive(id).length && chance(0.4)) return ['mafia', oneOf(others)];
+  if (role === 'liar' && chance(sizeOf(G.options) === 4 ? 0.5 : 0.15)) return ['mafia', oneOf(others)];
+  return chance(0.72) ? ['suspect', rank[0]] : ['trust', rank.at(-1)];
+}
+/* 누가 한마디 했을 때 봇의 반응 */
+function botsHear(t) {
+  const now = Date.now(), spoke = (id) => G.talks.some((x) => x.round === G.round && x.from === id && (x.kind === 'mafia' || x.kind === 'clean'));
+  G.alive.filter((id) => isBot(id) && id !== t.from).forEach((id) => {
+    const role = G.roles[id], claim = t.kind === 'mafia' || t.kind === 'clean';
+    if (t.target === id && t.kind === 'mafia') {
+      botPlan.items.push({ id, at: now + 900, run: () => emitEmoji(id, oneOf([1, 4])) });
+      if (role !== 'detective' && !spoke(id)) planTalk(id, now, 2500, 5500, () => role === 'mafia' && !matesOf(id).includes(t.from) && chance(0.9) ? ['mafia', t.from] : ['suspect', t.from]);
+    } else if (t.target === id && chance(0.6)) botPlan.items.push({ id, at: now + 1200, run: () => emitEmoji(id, t.kind === 'suspect' ? oneOf([1, 2, 4]) : 0) });
+    else if (claim && chance(0.4)) botPlan.items.push({ id, at: now + 1000 + Math.random() * 1500, run: () => emitEmoji(id, oneOf([2, 4])) });
+    if (claim && role === 'detective' && !spoke(id)) {  // 가짜 탐정이 나타나면 진짜 탐정이 나섭니다.
+      const m = knownMafia(id), f = G.found.filter((x) => !x.isMafia && G.alive.includes(x.target)).at(-1);
+      if (m || f) planTalk(id, now, 2000, 5000, () => spoke(id) ? null : m ? ['mafia', m] : ['clean', f.target]);
+    }
+  });
+}
+function emitEmoji(id, i) {
+  const e = { t: 'emoji', from: id, i };
+  conns.forEach((x) => send(x.c, e)); onEmoji(e);
+}
+function botTick(now) {
+  if (!G || !['night', 'day', 'vote'].includes(G.phase) || !G.players.some((p) => p.bot)) return;
+  const bots = G.players.filter((p) => p.bot).map((p) => p.id), live = bots.filter((id) => G.alive.includes(id));
+  if (botPlan.key !== gKey()) {
+    botPlan = { key: gKey(), start: now, items: [], noise: {} };
+    const quick = G.alive.every(isBot) ? 0.4 : 1;   // 사람이 모두 탈락했으면 빠르게
+    const at = (a, b) => now + (a + Math.random() * (b - a)) * quick;
+    if (G.phase === 'night') live.filter((id) => !(id in G.night)).forEach((id) => botPlan.items.push({ id, at: at(2000, 7000), run: () => hostHandle(id, { t: 'night', key: gKey(), target: botNight(id) }) }));
+    if (G.phase === 'vote') live.filter((id) => !(id in G.votes)).forEach((id) => botPlan.items.push({ id, at: at(2500, 8000), run: () => hostHandle(id, { t: 'vote', key: gKey(), target: botVote(id) }) }));
+    if (G.phase === 'day') {
+      live.filter((id) => !G.talks.some((t) => t.round === G.round && t.from === id)).forEach((id) => planTalk(id, now, 3000, 9000 + G.players.length * 1200, () => botSay(id)));
+      bots.filter((id) => !live.includes(id) && !G.hintUsed.includes(id)).forEach((id) => botPlan.items.push({ id, at: at(5000, 11000), run: () => {
+        const r = suspicion(id), sure = G.roles[id] === 'detective' && G.found.some((f) => f.isMafia && f.target === r[0][0]);
+        hostHandle(id, { t: 'hint', gameId: G.gameId, target: r[0][0], emoji: sure || chance(0.5) ? '👎' : '❓' });
+      } }));
+    }
+  }
+  if (G.phase === 'day') {
+    // 사람이 스킵에 동의하면 봇도 할 말을 마치고 따라갑니다. 사람이 모두 탈락했으면 봇끼리 빠르게 진행합니다.
+    const people = G.alive.filter((id) => !isBot(id)), hurry = people.length ? people.some((id) => G.skips.includes(id)) : now - botPlan.start > 10000;
+    if (hurry) {
+      botPlan.items.forEach((x) => { x.at = Math.min(x.at, now + 1500); });
+      const id = live.find((x) => !G.skips.includes(x) && !botPlan.items.some((i) => i.id === x));
+      if (id) return hostHandle(id, { t: 'skip', key: gKey(), on: true });
+    }
+  }
+  const i = botPlan.items.findIndex((x) => x.at <= now);
+  if (i >= 0) botPlan.items.splice(i, 1)[0].run();   // 한 번에 하나씩만 움직입니다.
+}
+
+/* ============================================================
+   6. 화면
+   ============================================================ */
+const btn = {
+  main: 'min-h-14 w-full rounded-2xl bg-lamp px-5 text-lg font-bold text-bg active:opacity-80 disabled:bg-line disabled:text-mute',
+  sub: 'min-h-14 w-full rounded-2xl border border-line bg-panel px-5 text-base font-semibold text-ink active:bg-line disabled:text-mute',
+};
+const PHASE = { night: ['🌙', '밤'], day: ['☀️', '낮'], vote: ['⚖️', '투표'], result: ['🏁', '결과'], lobby: ['🚪', '대기실'] };
+
+function render() {
+  put('#app', screen === 'room' && pub ? viewRoom() : screen === 'lobby' ? viewLobby() : viewConnecting());
+  put('#modal', viewModal());
+  const box = $('[data-talks]'); if (box) box.scrollTop = box.scrollHeight;   // 최근 말이 보이게
+  tickTimer();
+}
+const cache = {};
+function put(sel, html) {
+  if (cache[sel] === html) return;
+  cache[sel] = html;
+  const el = $(sel), f = document.activeElement?.id;
+  el.innerHTML = html;
+  if (f && el.querySelector('#' + CSS.escape(f))) $('#' + CSS.escape(f)).focus();
+}
+
+function viewLobby() {
+  const notice = typeof Peer === 'undefined' ? '연결 모듈을 불러오지 못했습니다. 인터넷 연결을 확인하고 새로고침해 주세요.' : '';
+  return `<main class="flex min-h-[92dvh] flex-col justify-center gap-8 px-6 py-10">
+    <header>
+      <h1 class="text-5xl font-extrabold tracking-tight">4인 마피아</h1>
+      <p class="mt-3 leading-relaxed text-mute">네 명이 각자 휴대폰으로 접속합니다. 모자란 자리는 봇이 채웁니다.<br>마피아, 탐정, 의사, 시민이 한 명씩입니다.</p>
+    </header>
+    ${notice || lobbyErr ? `<p role="alert" class="rounded-2xl border border-blood/50 px-4 py-3 text-blood">${esc(notice || lobbyErr)}</p>` : ''}
+    <div>
+      <label for="name" class="mb-2 block font-semibold">닉네임</label>
+      <input id="name" data-input="name" maxlength="8" autocomplete="off" placeholder="8자까지" class="h-14 w-full rounded-2xl border border-line bg-panel px-4 text-lg placeholder:text-mute">
+    </div>
+    <button data-act="create" class="${btn.main}" ${notice ? 'disabled' : ''}>방 만들기</button>
+    <button data-act="solo" class="${btn.sub} -mt-5">봇이랑 혼자 하기</button>
+    <div>
+      <label for="code" class="mb-2 block font-semibold">방 코드로 입장</label>
+      <div class="flex gap-3">
+        <input id="code" data-input="code" inputmode="text" lang="en" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="4자리" class="h-14 w-0 flex-1 rounded-2xl border border-line bg-panel px-4 text-center text-2xl font-bold tracking-[0.3em] tabular-nums placeholder:text-base placeholder:font-normal placeholder:tracking-normal placeholder:text-mute">
+        <button data-act="join" class="${btn.sub} !w-28" ${notice ? 'disabled' : ''}>입장</button>
+      </div>
+    </div>
+  </main>`;
+}
+function viewConnecting() {
+  if (screen === 'replaced') return `<main class="flex min-h-[92dvh] flex-col justify-center gap-6 px-6"><h1 class="text-2xl font-bold">다른 탭에서 게임을 열었습니다</h1><p class="text-mute">한 기기에서는 탭 하나로만 참가할 수 있습니다.</p><button data-act="reload" class="${btn.main}">이 탭에서 계속하기</button></main>`;
+  if (screen === 'error') return `<main class="flex min-h-[92dvh] flex-col justify-center gap-6 px-6"><h1 class="text-2xl font-bold">연결하지 못했습니다</h1><p role="alert" class="leading-relaxed text-mute">${esc(errorMsg)}</p><div class="space-y-3"><button data-act="retry" class="${btn.main}">다시 시도</button><button data-act="leave-now" class="${btn.sub}">로비로 돌아가기</button></div></main>`;
+  return `<main class="flex min-h-[92dvh] flex-col items-center justify-center gap-6 px-6 text-center"><div class="spinner" aria-hidden="true"></div><div role="status"><h1 class="text-2xl font-bold">연결 중...</h1><p class="mt-2 text-mute">${esc(connectMsg)}</p></div><p class="text-sm leading-relaxed text-mute">공용 와이파이에서는 연결이 느리거나 막힐 수 있습니다.<br>10초가 지나도 안 되면 LTE/5G로 바꿔 주세요.</p><button data-act="leave-now" class="${btn.sub} max-w-60">취소</button></main>`;
+}
+
+function viewRoom() {
+  const role = myPriv_()?.role;
+  const [icon, label] = PHASE[pub.phase];
+  const inGame = pub.phase !== 'lobby';
+  const warn = warning();
+  return `<header class="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-line bg-bg px-4">
+      <button data-act="ask-leave" aria-label="방 나가기" class="-ml-2 grid size-11 place-items-center rounded-xl text-xl text-mute active:bg-panel">←</button>
+      <p class="flex-1 font-semibold">${icon} ${inGame && pub.phase !== 'result' ? pub.round + '라운드 ' : ''}${label}<span class="ml-2 font-normal text-mute tabular-nums">${session.solo ? '봇전' : '방 ' + esc(session.code)}</span></p>
+      ${role && pub.phase !== 'result' ? `<button data-hold="role" aria-label="내 역할, 누르고 있는 동안 표시" class="min-h-11 rounded-xl border border-line bg-panel px-3 text-sm font-semibold active:bg-line">내 역할</button>` : ''}
+    </header>
+    ${warn ? `<p role="alert" class="bg-blood px-4 py-2.5 text-center text-sm font-semibold text-bg">${warn}</p>` : ''}
+    <main class="flex flex-1 flex-col gap-6 px-5 pt-6 pb-10">${{ lobby: viewWaiting, day: viewDay, vote: viewVote, night: viewNight, result: viewResult }[pub.phase]()}</main>`;
+}
+
+function warning() {
+  if (!isHost() || session.solo || peer?.open || (pub.phase !== 'lobby' && pub.players.every((p) => online.has(p.id)))) return '';
+  return '방을 다시 여는 중입니다. 잠시 뒤 친구들이 자동으로 돌아옵니다.';
+}
+function lostCard() {
+  return `<div class="fixed inset-0 z-[45] grid place-items-center bg-black/75 p-5"><div role="alertdialog" aria-modal="true" class="w-full max-w-[400px] rounded-3xl border border-line bg-panel p-6 text-center">
+    <h2 class="text-xl font-bold">${hostClosed ? '방장이 방을 닫았습니다' : '방장과 연결이 끊겼습니다'}</h2>
+    <p class="mt-2 leading-relaxed text-mute">${hostClosed ? '새 방을 만들거나 다른 코드로 입장해 주세요.' : '다시 연결하는 중입니다. 방장이 돌아오면 하던 곳부터 이어집니다.'}</p>
+    ${hostClosed ? '' : '<div class="mt-5 grid place-items-center"><div class="spinner" aria-hidden="true"></div></div>'}
+    <button data-act="leave-now" class="${btn.sub} mt-6">로비로 돌아가기</button></div></div>`;
+}
+const optionBadges = (o) => [['allowSelfHeal', '의사 자기 보호'], ['hideDeathRole', '사망자 역할 비공개'], ['useLiarMode', '거짓말쟁이 투입']]
+  .filter(([k]) => o[k] && !(k === 'allowSelfHeal' && noDoctor(o))).map(([, t]) => t);
+
+function viewWaiting() {
+  const size = sizeOf(pub.options), full = pub.players.length === size;
+  const deck = rolesFor(pub.options), makeup = Object.keys(ROLES).filter((k) => deck.includes(k)).map((k) => `${ROLES[k].name} ${deck.filter((x) => x === k).length}`).join(' · ');
+  const s = pub.options;
+  return `${session.solo ? `<section><h1 class="text-3xl font-extrabold">봇이랑 하기</h1><p class="mt-2 leading-relaxed text-mute">봇 ${size - 1}명과 한 판 합니다. 낮에 한마디 버튼으로 봇을 설득해 보세요.</p></section>
+    <section><h2 class="mb-3 font-semibold">인원</h2><div class="grid grid-cols-6 gap-2" role="group" aria-label="인원">${Object.keys(MAFIA_COUNT).map((n) => `<button data-act="set-size" data-v="${n}" aria-pressed="${size === +n}" class="min-h-13 rounded-xl border ${size === +n ? 'border-lamp text-lamp' : 'border-line'} bg-panel text-lg font-bold tabular-nums">${n}</button>`).join('')}</div>
+    <p class="mt-3 text-mute">${makeup}</p></section>` : `<section class="text-center">
+      <p class="text-mute">방 코드</p>
+      <p class="mt-1 text-7xl font-extrabold tracking-[0.12em] tabular-nums text-lamp">${esc(session.code)}</p>
+      <div class="mt-5 grid grid-cols-2 gap-3">
+        <button data-act="copy-code" class="${btn.sub}">코드 복사</button>
+        <button data-act="copy-link" class="${btn.sub}">초대 링크 복사</button>
+      </div>
+    </section>`}
+    <section>
+      <h2 class="mb-3 font-semibold">${session.solo ? '참가자' : '접속자'} ${pub.players.length}/${size}</h2>
+      <ul class="${size > 4 ? 'grid grid-cols-2' : 'divide-y divide-line'} rounded-2xl border border-line bg-panel">
+        ${Array.from({ length: size }, (_, i) => i).map((i) => { const p = pub.players[i]; return `<li ${p ? `data-pid="${p.id}"` : ''} class="flex min-h-14 items-center gap-2 px-4 ${p ? '' : 'text-mute'}">${p ? `<span class="font-semibold">${esc(p.name)}</span>${p.id === me.id ? '<span class="text-sm text-mute">나</span>' : ''}${p.id === pub.hostId ? '<span class="ml-auto text-sm text-lamp">방장</span>' : ''}${p.bot ? `<span class="text-sm text-mute">봇</span>${isHost() && !session.solo ? `<button data-act="del-bot" data-v="${p.id}" aria-label="${esc(p.name)} 봇 빼기" class="-mr-2 ml-auto min-h-11 rounded-xl px-3 text-sm font-semibold text-mute active:bg-line">빼기</button>` : ''}` : ''}` : `기다리는 중${isHost() ? '<button data-act="add-bot" class="-mr-2 ml-auto min-h-11 rounded-xl px-3 text-sm font-semibold text-lamp active:bg-line">봇 추가</button>' : ''}`}</li>`; }).join('')}
+      </ul>
+    </section>
+    <section class="space-y-3">
+      <h2 class="font-semibold">게임 옵션</h2>
+      ${isHost() ? `<div class="grid grid-cols-4 gap-2" role="group" aria-label="토론 시간">${CONFIG.DAY_OPTIONS.map((d) => `<button data-act="set-day" data-v="${d}" aria-pressed="${s.daySec === d}" class="min-h-12 rounded-xl border ${s.daySec === d ? 'border-lamp text-lamp' : 'border-line text-ink'} bg-panel font-semibold tabular-nums">${d}초</button>`).join('')}</div>
+      ${[['allowSelfHeal', '의사 자기 보호', noDoctor(s) ? '거짓말쟁이를 넣으면 의사가 없어 쓰이지 않습니다' : '의사가 자신도 지킬 수 있습니다'],
+        ['hideDeathRole', '사망자 역할 비공개', '탈락한 사람의 역할을 끝날 때 공개합니다'],
+        ['useLiarMode', '거짓말쟁이 투입', `${size === 4 ? '의사' : '시민 한 명'} 대신 들어가고, 투표로 처형되면 혼자 이깁니다`]].map(([k, t, d]) => `<button data-act="toggle" data-v="${k}" role="switch" aria-checked="${s[k]}" ${k === 'allowSelfHeal' && noDoctor(s) ? 'disabled' : ''} class="flex min-h-16 w-full items-center justify-between gap-3 rounded-2xl border border-line bg-panel px-4 py-3 text-left disabled:opacity-50"><span><span class="block font-semibold">${t}</span><span class="block text-sm text-mute">${d}</span></span><span class="shrink-0 font-bold ${s[k] ? 'text-lamp' : 'text-mute'}">${s[k] ? '켜짐' : '꺼짐'}</span></button>`).join('')}`
+      : `<p class="text-mute">토론 ${s.daySec}초${optionBadges(s).map((t) => ', ' + t).join('')}</p>`}
+    </section>
+    ${isHost() ? `<button data-act="start" class="${btn.main}" ${full ? '' : 'disabled'}>${full ? '게임 시작' : `${size - pub.players.length}명을 더 기다리는 중`}</button>
+      <p class="-mt-3 text-center text-sm text-mute">${session.solo ? '인터넷 연결 없이도 끝까지 할 수 있습니다.' : `방장 휴대폰이 게임을 진행합니다. 게임 중에는 화면을 켜 두세요.`}</p>` : `<p class="text-center text-mute">${full ? '방장이 게임을 시작하면 바로 진행됩니다.' : '네 명이 모이면 시작할 수 있습니다.'}</p>`}
+    ${emojiBar()}`;
+}
+
+/* 공통 조각 */
+const news = () => { const l = pub.publicLogs.at(-1); return l ? `<p class="rounded-2xl bg-panel px-4 py-4 leading-relaxed">${l.icon} ${esc(l.text)}</p>` : ''; };
+const roster = () => `<ul class="grid ${[4, 7, 8].includes(pub.players.length) ? 'grid-cols-4' : 'grid-cols-3'} gap-2">${pub.players.map((p) => {
+  const alive = pub.aliveIds.includes(p.id), on = online.has(p.id) || p.id === me.id;
+  return `<li data-pid="${p.id}" class="rounded-xl border border-line px-1 py-2.5 text-center ${alive ? '' : 'text-mute'}"><span class="block truncate font-semibold ${alive ? '' : 'line-through'}">${esc(p.name)}</span><span class="text-xs ${alive && !on ? 'text-blood' : 'text-mute'}">${!alive ? (pub.deadRoles[p.id] ? '탈락 · ' + ROLES[pub.deadRoles[p.id]].name : '탈락') : !on ? '연결 끊김' : p.id === me.id ? '나' : p.bot ? '봇' : '생존'}</span></li>`;
+}).join('')}</ul>`;
+const emojiBar = () => `<div class="mt-auto grid grid-cols-5 gap-2 pt-2" role="group" aria-label="이모지 반응">${EMOJIS.map((e, i) => `<button data-act="emoji" data-v="${i}" class="min-h-13 rounded-xl border border-line bg-panel text-2xl active:bg-line">${e}</button>`).join('')}</div>`;
+const smallTimer = () => `<p class="text-mute">남은 시간 <span data-timer class="font-bold text-ink tabular-nums"></span></p>`;
+const progress = (label) => `<div class="flex items-baseline justify-between"><p class="text-2xl font-bold tabular-nums">${label} ${pub.done}/${pub.need}</p>${smallTimer()}</div>`;
+const hints = () => pub.ghostHints.map((h) => `<div class="flex items-center gap-4 rounded-2xl border border-lamp/50 px-4 py-3"><span class="text-4xl">${h.emoji}</span><p><span class="block text-sm text-mute">👻 ${h.round}라운드에 온 유령의 힌트</span><span class="font-semibold">${esc(nameOf(h.target))}님에게</span></p></div>`).join('');
+
+function foundList() {
+  const f = myPriv_()?.investigationResult || [];
+  if (!f.length) return '';
+  return `<ul class="space-y-2">${f.map((x) => `<li class="rounded-2xl border border-line px-4 py-3"><span class="block text-sm text-mute">${x.round}라운드 조사 결과</span><span class="font-semibold">${esc(nameOf(x.target))}님은 ${x.isMafia ? '<span class="text-blood">마피아입니다</span>' : '<span class="text-leaf">마피아가 아닙니다</span>'}</span></li>`).join('')}</ul>`;
+}
+function ghostPanel() {
+  if (amAlive()) return '';
+  const used = myPriv_()?.mine.hintUsed, sending = pending?.body.t === 'hint';
+  if (used) return `<p class="rounded-2xl bg-panel px-4 py-4 text-mute">👻 힌트를 이미 보냈습니다. 남은 게임을 지켜봐 주세요.</p>`;
+  return `<section class="space-y-3 rounded-2xl border border-line bg-panel p-4">
+    <div><h2 class="text-lg font-bold">👻 유령의 힌트</h2><p class="mt-1 text-sm leading-relaxed text-mute">게임 중 한 번, 생존자 한 명에게 이모지를 보냅니다. 보낸 사람 이름 없이 모두에게 보입니다.</p></div>
+    <div class="grid grid-cols-3 gap-2">${pub.aliveIds.map((id) => `<button data-act="hint-target" data-v="${id}" aria-pressed="${hintTarget === id}" class="min-h-12 truncate rounded-xl border px-2 font-semibold ${hintTarget === id ? 'border-lamp text-lamp' : 'border-line'}">${esc(nameOf(id))}</button>`).join('')}</div>
+    <div class="grid grid-cols-3 gap-2">${HINTS.map((e) => `<button data-act="hint-emoji" data-v="${e}" aria-pressed="${hintEmoji === e}" class="min-h-13 rounded-xl border text-2xl ${hintEmoji === e ? 'border-lamp bg-line' : 'border-line'}">${e}</button>`).join('')}</div>
+    <button data-act="hint-send" class="${btn.main}" ${hintTarget && pub.aliveIds.includes(hintTarget) && hintEmoji && !sending ? '' : 'disabled'}>${sending ? '보내는 중' : '힌트 보내기'}</button>
+  </section>`;
+}
+function picker(ids) {
+  return `<div class="${ids.length > 5 ? 'grid grid-cols-2 gap-2' : 'space-y-2.5'}">${ids.map((id) => `<button data-act="pick" data-v="${id ?? ''}" aria-pressed="${selected === (id ?? 'none')}" class="flex min-h-16 w-full items-center justify-between rounded-2xl border px-5 text-left text-lg font-semibold ${selected === (id ?? 'none') ? 'border-lamp bg-panel text-lamp' : 'border-line bg-panel'}"><span>${id ? esc(nameOf(id)) + (id === me.id ? ' (나)' : '') : '기권'}</span><span>${selected === (id ?? 'none') ? '선택' : ''}</span></button>`).join('')}</div>`;
+}
+const waiting = (label, text, icon) => `<div class="rounded-2xl bg-panel px-5 py-10 text-center"><p class="breathe text-6xl">${icon}</p><p class="mt-5 text-2xl font-bold tabular-nums">${label} (${pub.done}/${pub.need})</p><p class="mt-2 text-mute">${text}</p><p class="dots mt-5" aria-hidden="true"><i></i><i></i><i></i></p></div>`;
+
+const hasBots = () => pub.players.some((p) => p.bot);
+function talkList() {
+  if (!hasBots() || !pub.talks.length) return '';
+  return `<section aria-live="polite"><h2 class="mb-2 font-semibold">오간 말</h2><ul data-talks class="max-h-72 space-y-2 overflow-y-auto rounded-2xl">${pub.talks.map((t) => `<li class="flex gap-3 rounded-2xl bg-panel px-4 py-3"><span class="w-14 shrink-0 truncate font-semibold ${t.from === me.id ? 'text-lamp' : ''}">${esc(nameOf(t.from))}</span><span>${esc(TALK[t.kind].text(nameOf(t.target)))}</span></li>`).join('')}</ul></section>`;
+}
+function talkPanel() {
+  if (!hasBots() || !amAlive()) return '';
+  const left = CONFIG.TALK_MAX - pub.talks.filter((t) => t.from === me.id).length;
+  if (left <= 0) return '<p class="text-center text-sm text-mute">오늘 할 수 있는 한마디를 모두 했습니다.</p>';
+  return `<section class="space-y-3 rounded-2xl border border-line bg-panel p-4">
+    <div class="flex items-baseline justify-between"><h2 class="font-bold">봇에게 한마디</h2><p class="text-sm text-mute">${left}번 남음</p></div>
+    <div class="grid grid-cols-3 gap-2">${pub.aliveIds.filter((id) => id !== me.id).map((id) => `<button data-act="talk-target" data-v="${id}" aria-pressed="${talkTarget === id}" class="min-h-12 truncate rounded-xl border px-2 font-semibold ${talkTarget === id ? 'border-lamp text-lamp' : 'border-line'}">${esc(nameOf(id))}</button>`).join('')}</div>
+    <div class="grid grid-cols-2 gap-2">${Object.entries(TALK).map(([k, t]) => `<button data-act="talk" data-v="${k}" ${talkTarget ? '' : 'disabled'} class="min-h-12 rounded-xl border border-line px-2 text-sm font-semibold active:bg-line disabled:text-mute">${t.label}</button>`).join('')}</div>
+    <p class="text-sm text-mute">${talkTarget ? '탐정이 아니어도 조사했다고 말할 수 있습니다.' : '누구 이야기인지 먼저 고르세요.'}</p>
+  </section>`;
+}
+function viewDay() {
+  const skip = pending?.body.t === 'skip' ? pending.body.on : !!mine().skip;
+  return `<section class="text-center">
+      <p data-timer class="text-[5.5rem] leading-none font-extrabold tracking-tight tabular-nums"></p>
+      <div class="mt-4 h-1.5 overflow-hidden rounded-full bg-line"><div data-bar class="h-full bg-lamp"></div></div>
+    </section>
+    ${news()}${hints()}${roster()}${talkList()}${talkPanel()}
+    ${amAlive() ? `<button data-act="skip" aria-pressed="${skip}" class="${btn.sub} ${skip ? '!border-lamp !text-lamp' : ''}">${skip ? '동의함' : '투표 스킵 동의'} <span class="tabular-nums">${pub.skipCount}/${pub.skipNeed}</span></button>
+      <p class="-mt-4 text-center text-sm text-mute">${pub.skipNeed}명이 동의하면 바로 투표로 넘어갑니다.<br>[내 역할]을 누르고 있으면 역할과 조사 결과가 보입니다.</p>${emojiBar()}` : ghostPanel()}`;
+}
+function viewVote() {
+  const m = mine(), sent = 'vote' in m;
+  let body;
+  if (!amAlive()) body = ghostPanel();
+  else if (sent) body = waiting('투표 완료', '모두 투표하면 결과가 나옵니다.', '⚖️');
+  else body = `<div><h2 class="text-2xl font-bold">마피아로 의심되는 사람은?</h2><p class="mt-1 text-mute">최다 득표자가 탈락합니다. 동률이거나 기권이 가장 많으면 무효입니다.</p></div>
+    ${picker([...pub.aliveIds.filter((id) => id !== me.id), null])}
+    <button data-act="submit-vote" class="${btn.main}" ${selected && !pending ? '' : 'disabled'}>${pending ? '보내는 중' : '투표하기'}</button>`;
+  return (sent && amAlive() ? smallTimer() : progress('투표')) + hints() + roster() + body + talkList() + (amAlive() ? emojiBar() : '');
+}
+function mateNote() {
+  const p = myPriv_(), live = (p.mates || []).filter((x) => pub.aliveIds.includes(x));
+  if (!live.length) return '';
+  return `<div class="rounded-2xl border border-line px-4 py-3"><p class="text-sm text-mute">동료 마피아${pub.round > 1 ? ' · 선택이 갈리면 내 선택을 따릅니다' : ''}</p>${live.map((x) => `<p class="mt-1 font-semibold">${esc(nameOf(x))} <span class="font-normal text-mute">${p.matePicks[x] ? '→ ' + esc(nameOf(p.matePicks[x])) : '고르는 중'}</span></p>`).join('')}</div>`;
+}
+function viewNight() {
+  const role = myPriv_()?.role, m = mine(), sent = amAlive() && 'night' in m && !editing;
+  let body;
+  if (!amAlive()) body = ghostPanel();
+  else if (!role) body = `<p class="py-10 text-center text-mute">역할을 받아 오는 중입니다.</p>`;
+  else if (sent) body = waiting('행동 완료', '모두 마치면 아침이 됩니다.', '🌙')
+    + `<button data-act="edit-night" class="${btn.sub}" ${pending ? 'disabled' : ''}>${pending ? '보내는 중' : '선택 변경'}</button>`;
+  else {
+    const t = {
+      mafia: pub.round === 1 ? ['아무나 한 명 고르세요', '첫날 밤은 습격할 수 없습니다. 고른 사람에게는 아무 일도 없습니다.'] : ['누구를 습격할까요?', noDoctor(pub.options) ? '이번 판에는 의사가 없습니다.' : '의사가 지키지 않으면 탈락합니다.'],
+      detective: ['누구를 조사할까요?', '아침이 되면 [내 역할]을 눌러 결과를 확인하세요.'],
+      liar: ['누가 의심스러운가요?', '게임에는 영향이 없습니다. 낮에 의심을 사서 투표로 처형당하면 이깁니다.'],
+      doctor: ['누구를 지킬까요?', pub.round === 1 ? '첫날 밤은 습격이 없습니다.' : '습격당해도 살아남게 합니다.'],
+      citizen: ['누가 의심스러운가요?', '게임에는 영향이 없고, 끝난 뒤 기록에 남습니다.'],
+    }[role];
+    body = `<div><h2 class="text-2xl font-bold">${t[0]}</h2><p class="mt-1 text-mute">${t[1]}</p></div>
+      ${mateNote()}${picker(nightTargets(role, me.id, pub.aliveIds, pub.options, myPriv_().mates))}
+      <button data-act="submit-night" class="${btn.main}" ${selected && !pending ? '' : 'disabled'}>${pending ? '보내는 중' : editing ? '이 사람으로 변경' : '결정하기'}</button>
+      ${editing ? `<button data-act="cancel-edit" class="${btn.sub}">변경 취소</button><p class="-mt-3 text-center text-sm text-mute">변경을 확정하기 전까지는 처음 선택이 유지됩니다.</p>` : ''}`;
+  }
+  return news() + (sent ? smallTimer() : progress('행동')) + body;
+}
+function viewResult() {
+  const w = pub.winner, roles = pub.roles || {}, tl = pub.timeline || [];
+  const iWon = w === ({ mafia: 'mafia', liar: 'liar' }[roles[me.id]] || 'citizen');
+  const badges = optionBadges(pub.options);
+  const n = (id) => esc(nameOf(id));
+  const rounds = [...new Set(tl.map((x) => x.round))];
+  const here = pub.players.filter((p) => p.id === me.id || online.has(p.id)).length;
+  const verb = { mafia: '습격', detective: '조사', doctor: '보호', liar: '의심', citizen: '의심' };
+  // 한 칸: 누구를 골랐는지 + 그 단계가 시작된 뒤 몇 초에 제출했는지
+  const cell = (x, tag) => !x ? '<span class="text-mute">탈락</span>'
+    : x.at == null ? `<span class="text-mute">${tag === '투표' ? '기권' : '행동 없음'}</span><span class="block text-xs text-mute">시간 초과</span>`
+    : `<span class="font-semibold">${x.target ? '→ ' + n(x.target) : '기권'}</span><span class="block text-xs text-mute tabular-nums">${tag === '투표' ? '' : tag + ' · '}${fmt(x.at * 1000)}</span>`;
+  const card = (r) => {
+    const ev = tl.filter((x) => x.round === r), night = ev.find((x) => x.type === 'night'), vote = ev.find((x) => x.type === 'vote'), day = ev.find((x) => x.type === 'day');
+    const hint = ev.filter((x) => x.type === 'hint');
+    const said = pub.talks.filter((t) => t.round === r);
+    const line = (icon, name, text) => `<li class="flex gap-3"><span>${icon}</span><span class="w-9 shrink-0 text-mute">${name}</span><span class="font-semibold">${text}</span></li>`;
+    return `<article class="overflow-hidden rounded-2xl border border-line bg-panel">
+      <h3 class="px-4 pt-4 text-lg font-bold text-lamp">${r}라운드</h3>
+      <ul class="space-y-1.5 px-4 pt-2 pb-4">
+        ${night ? line('🌙', '밤', esc(night.result)) : ''}
+        ${day ? line('☀️', '낮', `토론 ${fmt(day.sec * 1000)}${day.skipped ? ' 뒤 스킵 동의로 종료' : ''}`) : ''}
+        ${hint.map((h) => line('👻', '힌트', `${n(h.from)} → ${n(h.target)} ${h.emoji} <span class="font-normal text-mute">${PHASE[h.phase][1]} ${fmt(h.at * 1000)}</span>`)).join('')}
+        ${vote ? line('⚖️', '투표', esc(vote.result)) : ''}
+      </ul>
+      <table class="w-full table-fixed border-t border-line text-left text-sm">
+        <thead><tr class="text-mute"><th class="w-[34%] py-2 pl-4 font-normal">플레이어</th><th class="py-2 font-normal">밤 지목</th><th class="py-2 pr-4 font-normal">투표</th></tr></thead>
+        <tbody>${pub.players.map((p) => { const a = night?.acts.find((x) => x.id === p.id), v = vote?.votes.find((x) => x.id === p.id), role = roles[p.id];
+          return `<tr class="border-t border-line align-top"><th class="truncate py-2.5 pl-4 font-semibold">${ROLES[role].icon} ${esc(p.name)}</th><td class="py-2.5">${cell(a, role === 'mafia' && r === 1 ? '효과 없음' : verb[role])}</td><td class="py-2.5 pr-4">${vote ? cell(v, '투표') : '<span class="text-mute">투표 전 종료</span>'}</td></tr>`; }).join('')}</tbody>
+      </table>
+      ${said.length ? `<div class="border-t border-line px-4 py-3"><p class="mb-1 text-sm text-mute">오간 말</p><ul class="space-y-1 text-sm">${said.map((t) => `<li><span class="font-semibold">${n(t.from)}</span> ${esc(TALK[t.kind].text(nameOf(t.target)))}</li>`).join('')}</ul></div>` : ''}
+    </article>`;
+  };
+  return `<section class="py-4 text-center">
+      <p class="text-lg font-semibold ${iWon ? 'text-lamp' : 'text-mute'}">${iWon ? '이겼습니다' : '졌습니다'}</p>
+      <h1 class="mt-1 text-4xl font-extrabold ${{ mafia: 'text-blood', liar: 'text-lamp', citizen: 'text-leaf' }[w]}">${{ mafia: '마피아 승리', liar: '거짓말쟁이 단독 승리', citizen: '시민 승리' }[w]}</h1>
+      <p class="mt-2 text-mute">${{ mafia: sizeOf(pub.options) > 4 ? '마피아가 나머지 생존자만큼 남았습니다.' : '생존자가 2명 이하로 줄었습니다.', liar: '투표로 처형당하는 데 성공했습니다.', citizen: sizeOf(pub.options) > 4 ? '마피아를 모두 찾아냈습니다.' : '마피아를 찾아냈습니다.' }[w]}</p>
+      <ul class="mt-4 flex flex-wrap justify-center gap-2 text-sm" aria-label="적용된 옵션">${(badges.length ? badges : ['기본 규칙']).map((t) => `<li class="rounded-full border border-line px-3 py-1">${t}</li>`).join('')}</ul>
+    </section>
+    <section><h2 class="mb-3 text-lg font-bold">모두의 역할</h2>
+      <ul class="divide-y divide-line rounded-2xl border border-line bg-panel">${pub.players.map((p) => { const r = ROLES[roles[p.id]]; return `<li data-pid="${p.id}" class="flex min-h-14 items-center gap-3 px-4"><span class="text-2xl">${r.icon}</span><span class="font-semibold">${esc(p.name)}</span><span class="${roles[p.id] === 'mafia' ? 'text-blood' : 'text-mute'}">${r.name}</span><span class="ml-auto text-sm text-mute">${pub.aliveIds.includes(p.id) ? '생존' : '탈락'}</span></li>`; }).join('')}</ul>
+    </section>
+    <section><h2 class="mb-3 text-lg font-bold">라운드별 기록</h2>
+      <p class="-mt-2 mb-3 text-sm text-mute">시간은 그 단계가 시작된 뒤 제출하기까지 걸린 시간입니다.</p>
+      <div class="space-y-4">${rounds.map(card).join('')}</div>
+    </section>
+    ${isHost() ? `<div class="space-y-3"><button data-act="start" class="${btn.main}" ${here === pub.players.length ? '' : 'disabled'}>같은 멤버로 재시작${here === pub.players.length ? '' : ` (접속 ${here}/${pub.players.length})`}</button><button data-act="to-lobby" class="${btn.sub}">대기실로 돌아가기</button></div>` : '<p class="text-center text-mute">방장이 재시작하면 바로 다음 판이 시작됩니다.</p>'}
+    ${emojiBar()}`;
+}
+function roleCard() {
+  const p = myPriv_(), r = p && ROLES[p.role]; if (!r) return '';
+  const o = pub.options, mates = p.mates || [];
+  const desc = p.role === 'mafia' && sizeOf(o) > 4 ? '2라운드 밤부터 한 명을 습격합니다. 살아남은 마피아가 나머지 생존자 수 이상이 되면 승리합니다.' : r.desc;
+  return `<p class="text-mute">내 역할</p><p class="mt-3 text-6xl">${r.icon}</p><h2 class="mt-3 text-4xl font-extrabold">${r.name}</h2><p class="mt-1 text-mute">${r.side}</p>
+    <p class="mt-4 leading-relaxed">${desc}${p.role === 'doctor' ? (pub.options.allowSelfHeal ? ' 자신도 지킬 수 있습니다.' : ' 자신은 지킬 수 없습니다.') : ''}</p>
+    ${mates.length ? `<p class="mt-3 rounded-2xl border border-line px-4 py-3"><span class="block text-sm text-mute">동료 마피아</span><span class="font-semibold">${mates.map((x) => esc(nameOf(x)) + (pub.aliveIds.includes(x) ? '' : ' (탈락)')).join(', ')}</span></p>` : ''}
+    ${o.useLiarMode && p.role !== 'liar' ? `<p class="mt-2 text-sm text-mute">이번 판에는 ${noDoctor(o) ? '의사 대신 ' : ''}거짓말쟁이가 있습니다.</p>` : ''}
+    <div class="mt-4 text-left">${foundList()}</div>`;
+}
+/* 누르고 있는 동안에만 역할 표시 */
+function showPeek() { const c = roleCard(); if (c) { $('#peek').innerHTML = `<div class="max-h-[80dvh] overflow-hidden rounded-3xl border border-line bg-panel p-6 text-center shadow-2xl shadow-black">${c}</div>`; vibrate(10); } }
+function hidePeek() { $('#peek').innerHTML = ''; }
+function viewModal() {
+  if (screen === 'room' && lost) return lostCard();
+  if (!modal || !pub) return '';
+  let body = '';
+  if (modal === 'leave') {
+    body = `<h2 class="text-xl font-bold">방에서 나갈까요?</h2><p class="mt-2 leading-relaxed text-mute">${session.solo ? '지금 하던 게임이 끝납니다.' : isHost() ? '방장이 나가면 방이 닫히고 게임이 끝납니다.' : pub.phase === 'lobby' ? '같은 코드로 다시 들어올 수 있습니다.' : '나가 있는 동안 내 차례는 시간이 지나면 기권으로 처리됩니다. 같은 코드로 다시 들어올 수 있습니다.'}</p>
+      <div class="mt-6 grid grid-cols-2 gap-3"><button data-act="close" class="${btn.sub}">계속하기</button><button data-act="leave-now" class="${btn.sub} !text-blood">나가기</button></div>`;
+  } else {
+    body = roleCard(); if (!body) return '';
+    body += `<p class="mt-4 text-sm text-mute">다시 볼 때는 오른쪽 위 [내 역할]을 누르고 있으세요.</p><button data-act="close" class="${btn.main} mt-5">확인</button>`;
+  }
+  return `<div data-act="close" class="fixed inset-0 z-40 grid place-items-center bg-black/75 p-5"><div data-stop role="dialog" aria-modal="true" class="max-h-[88dvh] w-full max-w-[400px] overflow-y-auto rounded-3xl border border-line bg-panel p-6 text-center">${body}</div></div>`;
+}
+
+let shownLeft = 0;
+function tickTimer() {
+  if (!pub || !pub.timer) return;
+  // 방장이나 연결이 끊긴 동안에는 마지막 숫자에서 멈춥니다.
+  if (!lost) shownLeft = Math.max(0, deadline - Date.now());
+  const left = shownLeft;
+  document.querySelectorAll('[data-timer]').forEach((el) => {
+    const t = fmt(left); if (el.textContent !== t) el.textContent = t;
+    el.style.color = left <= 10000 ? '#f0695f' : '';
+  });
+  const bar = $('[data-bar]'); if (bar) bar.style.width = Math.min(100, left / (pub.timer * 10)) + '%';
+}
+function showShield() {
+  lockUntil = Date.now() + CONFIG.SHIELD_MS;
+  const el = $('#shield'), [i, l] = PHASE[pub.phase];
+  el.innerHTML = `<div class="text-center"><p class="text-7xl">${i}</p><p class="mt-4 text-3xl font-extrabold">${l}</p></div>`;
+  el.style.pointerEvents = 'auto'; el.style.opacity = '1';
+  clearTimeout(showShield.t);
+  showShield.t = setTimeout(() => { el.style.opacity = '0'; el.style.pointerEvents = 'none'; }, CONFIG.SHIELD_MS);
+}
+function toast(msg) {
+  $('#toast').innerHTML = `<span class="inline-block rounded-2xl bg-ink px-4 py-3 font-semibold text-bg">${esc(msg)}</span>`;
+  clearTimeout(toast.t); toast.t = setTimeout(() => { $('#toast').innerHTML = ''; }, 2200);
+}
+/* 플레이어 카드 위로 2초간 떠오르는 이모지 */
+function floatEmoji(id, e) {
+  const box = $('#floats'), card = $(`[data-pid="${CSS.escape(id)}"]`)?.getBoundingClientRect(), d = document.createElement('div');
+  const x = card ? card.left + card.width / 2 : innerWidth / 2, y = card ? card.top - 6 : innerHeight - 160;
+  d.className = 'floaty absolute flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-line bg-panel px-3 py-1';
+  d.style.left = Math.min(innerWidth - 60, Math.max(60, x + (Math.random() * 16 - 8))) + 'px';
+  d.style.top = Math.min(innerHeight - 70, Math.max(130, y)) + 'px';
+  d.innerHTML = `<span class="text-3xl">${e}</span><span class="text-sm font-semibold">${esc(nameOf(id))}</span>`;
+  box.append(d); setTimeout(() => d.remove(), 2000);
+  while (box.children.length > 12) box.firstChild.remove();
+}
+const emojiAllowed = (id) => pub && pub.phase !== 'night' && pub.players.some((p) => p.id === id) && (['lobby', 'result'].includes(pub.phase) || pub.aliveIds.includes(id));
+function onEmoji(p) { if (p && EMOJIS[p.i] && emojiAllowed(p.from)) floatEmoji(p.from, EMOJIS[p.i]); }
+
+/* ============================================================
+   7. 입력
+   ============================================================ */
+async function copy(text, msg) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const t = document.createElement('textarea'); t.value = text; t.style.position = 'fixed'; t.style.opacity = '0';
+    document.body.append(t); t.select(); const ok = document.execCommand('copy'); t.remove();
+    if (!ok) return toast('복사하지 못했습니다. 코드를 직접 알려 주세요.');
+  }
+  toast(msg);
+}
+let lastEmoji = 0;
+const actions = {
+  create() { if (checkName()) begin(newCode(), true); },
+  join() {
+    if (!checkName()) return;
+    if (codeInput.length !== 4) { lobbyErr = '방 코드 4자리를 입력해 주세요. O, 0, I, 1은 쓰지 않습니다.'; render(); return $('#code').focus(); }
+    begin(codeInput, false);
+  },
+  solo() {
+    if (!checkName()) return;
+    session = { code: 'SOLO', isHost: true, solo: true }; claimTab();
+    me.id = 's' + rid().slice(0, 6); lobbyErr = '';
+    G = newGame(); G.players = [{ id: me.id, secret: me.secret, name: me.name }];
+    G.options.size = MAFIA_COUNT[store.get('botSize')] ? store.get('botSize') : CONFIG.PLAYERS;
+    while (G.players.length < sizeOf(G.options)) addBot();
+    screen = 'room'; saveSession(); publish();
+  },
+  'set-size'(v) {
+    if (!session?.solo || G?.phase !== 'lobby' || !MAFIA_COUNT[v]) return;
+    G.options.size = +v; store.set('botSize', +v);
+    G.players = G.players.slice(0, +v); while (G.players.length < +v) addBot();
+    publish();
+  },
+  'add-bot'() { if (isHost()) { addBot(); publish(); } },
+  'del-bot'(v) { if (G?.phase === 'lobby' && isBot(v)) { G.players = G.players.filter((p) => p.id !== v); publish(); } },
+  'talk-target'(v) { talkTarget = talkTarget === v ? null : v; },
+  talk(v) { if (talkTarget) { sendAction({ t: 'talk', key: phaseKey(pub), kind: v, target: talkTarget }); talkTarget = null; vibrate(20); } },
+  retry() { begin(session.code, session.isHost); },
+  reload() { location.reload(); },
+  'ask-leave'() { modal = 'leave'; },
+  'leave-now'() { leaveRoom(); },
+  close() { modal = null; },
+  'copy-code'() { copy(session.code, '방 코드를 복사했습니다.'); },
+  'copy-link'() { copy(`${location.origin}${location.pathname}?room=${session.code}`, '초대 링크를 복사했습니다.'); },
+  'set-day'(v) { if (G?.phase === 'lobby') { G.options.daySec = +v; publish(); } },
+  toggle(k) { if (G?.phase === 'lobby' && ['allowSelfHeal', 'hideDeathRole', 'useLiarMode'].includes(k)) { G.options[k] = !G.options[k]; publish(); } },
+  start() { startGame(); },
+  'to-lobby'() { if (G?.phase === 'result') { G = newGame(G); G.players = G.players.filter((p) => isOnline(p.id)); publish(); } },
+  pick(v) { if (!pending) { selected = v || 'none'; vibrate(10); } },
+  'submit-night'() { if (selected && !pending) { editing = false; submit({ t: 'night', target: selected }); } },
+  'edit-night'() { selected = mine().night; editing = true; },
+  'cancel-edit'() { editing = false; },
+  'submit-vote'() { if (selected && !pending) submit({ t: 'vote', target: selected === 'none' ? null : selected }); },
+  skip() { if (!pending) submit({ t: 'skip', on: !mine().skip }); },
+  'hint-target'(v) { hintTarget = v; },
+  'hint-emoji'(v) { hintEmoji = v; },
+  'hint-send'() { if (!pending) submit({ t: 'hint', gameId: pub.gameId, target: hintTarget, emoji: hintEmoji }); },
+  emoji(v) {
+    if (Date.now() - lastEmoji < 600 || !emojiAllowed(me.id)) return;
+    lastEmoji = Date.now(); vibrate(10);
+    const e = { t: 'emoji', from: me.id, i: +v }; onEmoji(e);
+    if (isHost()) conns.forEach((x) => send(x.c, e)); else send(link, e);
+  },
+};
+function checkName() {
+  me.name = me.name.trim().slice(0, 8);
+  if (me.name) { store.set('nickname', me.name); return true; }
+  lobbyErr = '닉네임을 입력해 주세요.'; render(); $('#name').focus(); return false;
+}
+function begin(code, host) {
+  session = { code, isHost: host };
+  creating = host; restoring = false; connectAt = Date.now(); lobbyErr = ''; screen = 'connecting';
+  connectMsg = host ? '방을 만들고 있습니다.' : `${code} 방에 들어가고 있습니다.`;
+  claimTab(); render(); if (host) hostOpen(); else guestConnect();
+}
+document.addEventListener('click', (e) => {
+  if (pub && pub.phase !== 'lobby') keepAwake();  // 자동 요청이 거절된 기기는 터치할 때 다시 시도
+  if (Date.now() < lockUntil) { e.preventDefault(); e.stopPropagation(); return; }
+  const el = e.target.closest('[data-act]');
+  if (!el || el.disabled) return;
+  if (el.dataset.act === 'close' && el.tagName !== 'BUTTON' && e.target !== el) return;
+  actions[el.dataset.act]?.(el.dataset.v);
+  render();
+}, true);
+document.addEventListener('pointerdown', (e) => { if (e.target.closest('[data-hold]') && e.button === 0) showPeek(); });
+['pointerup', 'pointercancel'].forEach((t) => document.addEventListener(t, hidePeek));
+addEventListener('blur', hidePeek);
+document.addEventListener('contextmenu', (e) => { if (e.target.closest('[data-hold]')) e.preventDefault(); });
+document.addEventListener('keydown', (e) => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat && e.target.closest?.('[data-hold]')) { e.preventDefault(); showPeek(); } });
+document.addEventListener('keyup', hidePeek);
+document.addEventListener('input', (e) => {
+  if (e.target.dataset.input === 'name') me.name = e.target.value;
+  if (e.target.dataset.input === 'code' && !e.isComposing) e.target.value = codeInput = cleanCode(e.target.value);
+});
+document.addEventListener('compositionend', (e) => { if (e.target.dataset?.input === 'code') e.target.value = codeInput = cleanCode(e.target.value); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing && e.target.id === 'code') { actions.join(); }
+  if (e.key === 'Escape' && modal) { modal = null; render(); }
+});
+/* 입력칸은 다시 그려져도 값이 유지되도록 채웁니다. */
+new MutationObserver(() => {
+  const n = $('#name'), c = $('#code');
+  if (n && n.value !== me.name) n.value = me.name;
+  if (c && c.value !== codeInput) c.value = codeInput;
+}).observe($('#app'), { childList: true });
+
+/* ============================================================
+   8. 재접속·화면 유지·중복 탭
+   ============================================================ */
+let wake = null, wakeAsking = false;
+async function keepAwake() {
+  if (wake || wakeAsking || document.hidden || !navigator.wakeLock) return;
+  wakeAsking = true;
+  try { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); } catch { wake = null; }
+  wakeAsking = false;
+}
+function resume() {
+  hidePeek();
+  if (document.hidden || !session || screen === 'replaced') return;
+  if (screen === 'room') keepAwake();
+  loop();
+}
+document.addEventListener('visibilitychange', resume);
+addEventListener('online', resume);
+/* 새로고침·탭 닫기를 상대에게 바로 알립니다. */
+addEventListener('pagehide', () => { if (isHost()) { persist(); conns.forEach((x) => send(x.c, { t: 'bye' })); } else send(link, { t: 'bye' }); });
+addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
+
+const tabId = rid();
+const bc = 'BroadcastChannel' in window ? new BroadcastChannel(NS + 'tab') : null;
+const claimTab = () => bc?.postMessage(tabId);
+if (bc) bc.onmessage = ({ data }) => {
+  if (data === tabId || !session) return;
+  dropPeer(); session = G = pub = null; creating = lost = false; modal = null; screen = 'replaced'; render();
+};
+
+let lastLoop = Date.now(), lastWarn = '';
+function loop() {
+  const now = Date.now(), gap = now - lastLoop;
+  if (gap < 450) return;
+  lastLoop = now;
+  if (session && screen !== 'error') { if (isHost()) { hostNetTick(now, gap); hostTick(now, gap); botTick(now); } else guestTick(now, gap); }
+  if (pending && now - pending.at > 2000 && !lost) {
+    pending.at = now; pending.tries = (pending.tries || 0) + 1;
+    if (pending.body.t === 'hint' && pending.tries > 4) { pending = null; toast('힌트를 보내지 못했습니다. 다시 골라 주세요.'); render(); }
+    else sendAction(pending.body);
+  }
+  const w = screen === 'room' && pub ? warning() : '';
+  if (w !== lastWarn) { lastWarn = w; render(); }
+}
+setInterval(loop, 500);
+setInterval(tickTimer, 200);
+
+(function boot() {
+  render();
+  const solo = !!store.get('solo');
+  if (typeof Peer === 'undefined' && !solo) return;
+  const code = solo ? 'SOLO' : cleanCode(store.get('roomCode')), saved = store.get('host'), wasHost = !!store.get('isHost');
+  if (code.length !== 4 || Date.now() - (store.get('savedAt') || 0) > CONFIG.SESSION_TTL_MS || (wasHost && !saved?.G)) return;
+  if (!wasHost && codeInput && codeInput !== code) return;  // 새 초대 링크가 우선
+  session = { code, isHost: wasHost, solo }; claimTab();
+  if (wasHost) {
+    G = saved.G; me.id = G.players.find((p) => p.secret === me.secret)?.id;
+    if (G.deadline) G.deadline += Date.now() - saved.savedAt;  // 꺼져 있던 시간만큼 연장
+    if (G.phase === 'lobby') G.players = G.players.filter((p) => p.id === me.id || p.bot);
+    screen = 'room'; if (!solo) hostOpen(); sendPrivate(me.id); publish();
+  } else {
+    restoring = true; connectAt = Date.now(); screen = 'connecting'; connectMsg = '진행 중이던 방으로 돌아가고 있습니다.';
+    render(); guestConnect();
+  }
+})();
+</script>
+</body>
+</html>
